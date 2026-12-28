@@ -122,6 +122,18 @@ def imprimir_analisis(tier_primary: float, tier_secondary: float) -> None:
     else:
         print("  Aún sin pares propios capturados. Ejecuta sin flags o con --once.")
 
+    senal = evaluar_senal_actual(tier_primary=tier_primary, tier_secondary=tier_secondary)
+    pron = senal.get("pronostico") or {}
+    if pron.get("ok"):
+        print("\n" + "=" * 78)
+        print("6. PRONÓSTICO ESTADÍSTICO (WALK-FORWARD RIDGE)")
+        print("=" * 78)
+        c, h24, h48 = pron["corto"], pron["h24"], pron["h48"]
+        print(f"  Corto ({c['ventana']}): {c['texto']} ({c['cambio_pct']:+.3f}% -> ~{c['precio_bs']:,.2f} Bs)")
+        print(f"  24h (+1d): {h24['texto']} | pred={h24['pred_pct']:+.3f}% (~{h24['precio_bs']:,.2f} Bs) | IQR={h24['p25_bs']:,.0f}-{h24['p75_bs']:,.0f} | Prob↑={h24['prob_subida_pct']:.1f}% | HR OOS={h24['hit_rate_pct']:.1f}% | MAE={h24['mae_pct']:.2f}%")
+        print(f"  48h (+2d): {h48['texto']} | pred={h48['pred_pct']:+.3f}% (~{h48['precio_bs']:,.2f} Bs) | IQR={h48['p25_bs']:,.0f}-{h48['p75_bs']:,.0f} | Prob↑={h48['prob_subida_pct']:.1f}% | HR OOS={h48['hit_rate_pct']:.1f}% | MAE={h48['mae_pct']:.2f}%")
+        print(f"  Consejo: {senal.get('consejo_simple', '')}")
+
 
 def imprimir_panel_vivo(muestras: list[dict], cfg: dict) -> None:
     senal = evaluar_senal_actual(muestras_actuales=muestras)
@@ -154,6 +166,15 @@ def imprimir_panel_vivo(muestras: list[dict], cfg: dict) -> None:
             f"(ahorro {eq_p['ahorro_usdt_cubrir']:.2f} USDT / {eq_p['ahorro_pct_cubrir']:.1f}%)"
         )
     print(f"| SEÑAL: {senal['clasificacion']} (Compra {senal['score_compra']:.0f}/100 | Venta {senal['score_venta']:.0f}/100)")
+    pron = senal.get("pronostico") or {}
+    if pron.get("ok"):
+        c = pron["corto"]
+        h24 = pron["h24"]
+        h48 = pron["h48"]
+        print(f"| PRONÓSTICO {c['ventana']}: {c['texto']} ({c['cambio_pct']:+.2f}% -> ~{c['precio_bs']:,.0f} Bs)")
+        print(f"| PRONÓSTICO 24h: {h24['texto']} (~{h24['p25_bs']:,.0f}-{h24['p75_bs']:,.0f} Bs | prob {h24['prob_subida_pct']:.0f}% | HR {h24['hit_rate_pct']:.1f}%)")
+        print(f"| PRONÓSTICO 48h: {h48['texto']} (~{h48['p25_bs']:,.0f}-{h48['p75_bs']:,.0f} Bs | prob {h48['prob_subida_pct']:.0f}% | HR {h48['hit_rate_pct']:.1f}%)")
+        print(f"| CONSEJO: {senal.get('consejo_simple', '')}")
     print(f"| Próx. compra: {senal['prox_compra']}")
     print(f"| Próx. venta : {senal['prox_venta']}")
     print("+" + "-" * 68 + "+")

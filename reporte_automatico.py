@@ -31,6 +31,7 @@ from collector import (
     leer_estado_bot,
     now_vet,
     recolectar_muestra,
+    registrar_pronostico_csv,
     seed_historico,
     sincronizar_archivos_y_db,
 )
@@ -161,6 +162,7 @@ def main() -> None:
         sys.exit(1)
 
     senal = evaluar_senal_actual(muestras_actuales=muestras)
+    registrar_pronostico_csv(senal.get("pronostico") or {})
     prim = senal.get("primary") or {}
     print(
         f"[+] Captura BDV ({len(muestras)} tickets) | {prim.get('ts_vet')} | "

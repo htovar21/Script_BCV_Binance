@@ -606,6 +606,391 @@ def _proxima_ventana_sugerida(
     return f"{dia_txt} ~{prox:02d}:00 VET (top histórico: {horas_fmt} VET)"
 
 
+def _clasificar_dir(pred_pct: float, prob_sub: float) -> tuple[str, str]:
+    if pred_pct >= 0.25 and prob_sub >= 56.0:
+        return "sube", "📈 Tendencia a SUBIR"
+    if pred_pct <= -0.10 or prob_sub <= 45.0:
+        return "baja", "📉 Posible freno o BAJA"
+    return "estable", "➡️ Tendencia ESTABLE"
+
+
+def _generar_consejo_simple(accion: str, pron: dict[str, Any], hora_vet: int) -> str:
+    if not pron.get("ok"):
+        return "Revisa la tasa nuevamente mañana entre 8 y 10 AM."
+    d12 = pron["corto"]["dir"]
+    d24 = pron["h24"]["dir"]
+    d48 = pron["h48"]["dir"]
+
+    if accion == "compra":
+        return "Buen precio para comprar USDT hoy sin esperar."
+    if accion == "venta":
+        if d12 == "sube" and hora_vet < 15:
+            return "Está alto, pero suele pagar mejor hoy entre 3 y 6 PM."
+        if d24 == "baja" or d48 == "baja":
+            return "Buen momento para vender USDT hoy antes de que afloje."
+        return "Está pagando bien para vender USDT hoy."
+
+    # accion == "neutral"
+    if d24 == "sube" or d48 == "sube":
+        return "Si tienes bolívares, conviene comprar pronto antes de que siga subiendo."
+    if d12 == "baja" and hora_vet >= 15:
+        return "Si vas a comprar, espera hasta mañana entre 8 y 10 AM."
+    if d24 == "baja":
+        return "Si tienes bolívares sin apuro, puedes esperar 1 a 2 días; no guardes bolívares toda la semana."
+    return "Precio normal: compra en la mañana (8–11 AM) o vende en la tarde (3–6 PM)."
+
+
+def _fit_ridge_walkforward(
+    df_m: pd.DataFrame,
+    fcols: list[str],
+    target_col: str,
+    x_today: np.ndarray,
+    lam: float = 10.0,
+) -> dict[str, Any]:
+    """Ajusta Ridge causal (walk-forward) y estima bandas empíricas de error fuera de muestra."""
+    n = len(df_m)
+    if n < 20:
+        return {
+            "pred_pct": 0.0,
+            "res": np.array([-0.5, 0.0, 0.5]),
+            "hit_rate_pct": 55.0,
+            "mae_pct": 0.6,
+            "n_oos": 0,
+            "beta": {k: 0.0 for k in (["intercepto"] + fcols)},
+        }
+
+    reg = np.diag([0.0] + [lam] * len(fcols))
+    X_all = np.column_stack([np.ones(n)] + [df_m[c].to_numpy(dtype=float) for c in fcols])
+    y_all = df_m[target_col].to_numpy(dtype=float)
+
+    start_idx = min(60, max(15, n // 3))
+    preds: list[float] = []
+    actuals: list[float] = []
+    for i in range(start_idx, n):
+        Xt = X_all[:i]
+        yt = y_all[:i]
+        beta_i = np.linalg.solve(Xt.T @ Xt + reg, Xt.T @ yt)
+        preds.append(float(X_all[i] @ beta_i))
+        actuals.append(float(y_all[i]))
+
+    p_arr = np.array(preds, dtype=float)
+    a_arr = np.array(actuals, dtype=float)
+    res_arr = a_arr - p_arr if len(a_arr) > 0 else np.array([-0.5, 0.0, 0.5])
+    hit_rate = float(((p_arr > 0) == (a_arr > 0)).mean() * 100.0) if len(a_arr) > 0 else 55.0
+    mae = float(np.abs(res_arr).mean()) if len(res_arr) > 0 else 0.6
+
+    beta_final = np.linalg.solve(X_all.T @ X_all + reg, X_all.T @ y_all)
+    pred_today = float(x_today @ beta_final)
+    pred_today = max(-8.0, min(8.0, pred_today))
+    beta_dict = {k: float(v) for k, v in zip(["intercepto"] + fcols, beta_final)}
+
+    return {
+        "pred_pct": pred_today,
+        "res": res_arr,
+        "hit_rate_pct": hit_rate,
+        "mae_pct": mae,
+        "n_oos": int(len(a_arr)),
+        "beta": beta_dict,
+    }
+
+
+def calcular_pronostico_usdt(
+    muestra_primaria: dict[str, Any] | None = None,
+    tier_usd: float = 500.0,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Pronóstico estadístico causal 6–12h, 24h y 48h con validación walk-forward Ridge."""
+    if muestra_primaria is None:
+        mapa = get_ultimas_muestras_propias(db_path=db_path)
+        muestra_primaria = mapa.get(float(tier_usd)) or (next(iter(mapa.values()), None))
+
+    daily = _cargar_serie_diaria_dedup(tier_usd=tier_usd, db_path=db_path)
+    if muestra_primaria is None and daily.empty:
+        return {"ok": False, "error": "Sin datos suficientes para pronosticar."}
+
+    ahora = now_vet()
+    hora_act = ahora.hour
+
+    if muestra_primaria is not None:
+        bcv_now = float(muestra_primaria["bcv"])
+        buy_now = float(muestra_primaria.get("p2p_buy_median") or muestra_primaria.get("p2p_sell_median") or bcv_now)
+        sell_now = float(muestra_primaria.get("p2p_sell_median") or buy_now)
+        ts_vet_now = str(muestra_primaria.get("ts_vet") or ahora.strftime("%Y-%m-%dT%H:%M:%S-04:00"))
+    else:
+        last_r = daily.iloc[-1]
+        bcv_now = float(last_r["bcv"])
+        buy_now = float(last_r["p2p_buy"])
+        sell_now = float(last_r["p2p_sell"] if pd.notna(last_r["p2p_sell"]) else buy_now)
+        ts_vet_now = ahora.strftime("%Y-%m-%dT%H:%M:%S-04:00")
+
+    # Construir serie diaria continua e inyectar el valor en vivo de hoy
+    if not daily.empty:
+        d_idx = daily.set_index("fecha").sort_index()
+        hoy_ts = pd.Timestamp(ahora.date())
+        end_ts = max(d_idx.index.max(), hoy_ts)
+        full_d = d_idx.reindex(pd.date_range(d_idx.index.min(), end_ts, freq="D"))
+        full_d["p2p"] = full_d["p2p_buy"].ffill()
+        full_d["bcv"] = full_d["bcv"].ffill()
+        full_d.loc[hoy_ts, "p2p"] = buy_now
+        full_d.loc[hoy_ts, "bcv"] = bcv_now
+    else:
+        hoy_ts = pd.Timestamp(ahora.date())
+        full_d = pd.DataFrame({"p2p": [buy_now], "bcv": [bcv_now]}, index=[hoy_ts])
+
+    full_d["brecha"] = (full_d["p2p"] - full_d["bcv"]) / full_d["bcv"] * 100.0
+    full_d["ma15_br"] = full_d["brecha"].rolling(15, min_periods=5).mean()
+    full_d["std15_br"] = full_d["brecha"].rolling(15, min_periods=5).std(ddof=0)
+    full_d["z_br"] = ((full_d["brecha"] - full_d["ma15_br"]) / full_d["std15_br"].replace(0, np.nan)).clip(-3.0, 3.0)
+    full_d["bcv_mom3"] = (full_d["bcv"].pct_change(3) * 100.0).clip(-10.0, 15.0)
+    full_d["p2p_mom1"] = (full_d["p2p"].pct_change(1) * 100.0).clip(-10.0, 15.0)
+    full_d["p2p_mom3"] = (full_d["p2p"].pct_change(3) * 100.0).clip(-15.0, 25.0)
+
+    pdow_df = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    _, pdom_df = calcular_perfil_mensual(tier_usd=tier_usd, db_path=db_path)
+    ph_df = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
+
+    pdow_map = (
+        dict(zip(pdow_df["dow"].astype(int), pdow_df["brecha_rel_media"].fillna(0.0)))
+        if not pdow_df.empty
+        else {}
+    )
+    pdom_map = (
+        dict(zip(pdom_df["dia_mes"].astype(int), pdom_df["brecha_rel_media"].fillna(0.0)))
+        if not pdom_df.empty
+        else {}
+    )
+
+    def _cal_val(ts: pd.Timestamp) -> float:
+        return float(pdow_map.get(int(ts.dayofweek), 0.0) * 0.5 + pdom_map.get(int(ts.day), 0.0) * 0.3)
+
+    cal_series = pd.Series([_cal_val(d) for d in full_d.index], index=full_d.index)
+    full_d["cal_delta_1d"] = cal_series.shift(-1) - cal_series
+    full_d["cal_delta_2d"] = cal_series.shift(-2) - cal_series
+    full_d["fwd_1d"] = (full_d["p2p"].shift(-1) - full_d["p2p"]) / full_d["p2p"] * 100.0
+    full_d["fwd_2d"] = (full_d["p2p"].shift(-2) - full_d["p2p"]) / full_d["p2p"] * 100.0
+
+    # Vector de características de hoy
+    last_row = full_d.iloc[-1]
+    cal_today = _cal_val(hoy_ts)
+    cal_d1_today = _cal_val(hoy_ts + pd.Timedelta(days=1)) - cal_today
+    cal_d2_today = _cal_val(hoy_ts + pd.Timedelta(days=2)) - cal_today
+
+    def _safe(v: Any) -> float:
+        try:
+            fv = float(v)
+            return 0.0 if (math.isnan(fv) or math.isinf(fv)) else fv
+        except (TypeError, ValueError):
+            return 0.0
+
+    feat_now = {
+        "p2p_mom1": _safe(last_row["p2p_mom1"]),
+        "p2p_mom3": _safe(last_row["p2p_mom3"]),
+        "bcv_mom3": _safe(last_row["bcv_mom3"]),
+        "z_br": _safe(last_row["z_br"]),
+        "cal_delta_1d": cal_d1_today,
+        "cal_delta_2d": cal_d2_today,
+    }
+
+    feats_1d = ["p2p_mom1", "p2p_mom3", "bcv_mom3", "z_br", "cal_delta_1d"]
+    feats_2d = ["p2p_mom1", "p2p_mom3", "bcv_mom3", "z_br", "cal_delta_2d"]
+
+    x_now_1d = np.array([1.0] + [feat_now[c] for c in feats_1d], dtype=float)
+    x_now_2d = np.array([1.0] + [feat_now[c] for c in feats_2d], dtype=float)
+
+    m24 = _fit_ridge_walkforward(full_d.dropna(subset=feats_1d + ["fwd_1d"]), feats_1d, "fwd_1d", x_now_1d)
+    m48 = _fit_ridge_walkforward(full_d.dropna(subset=feats_2d + ["fwd_2d"]), feats_2d, "fwd_2d", x_now_2d)
+
+    def _pack_horizon(m: dict[str, Any]) -> dict[str, Any]:
+        pred_pct = float(m["pred_pct"])
+        res = m["res"]
+        dist = pred_pct + res
+        prob_sub = float((dist > 0).mean() * 100.0)
+        d_key, d_txt = _clasificar_dir(pred_pct, prob_sub)
+        return {
+            "pred_pct": pred_pct,
+            "precio_bs": buy_now * (1.0 + pred_pct / 100.0),
+            "p10_bs": buy_now * (1.0 + float(np.quantile(dist, 0.10)) / 100.0),
+            "p25_bs": buy_now * (1.0 + float(np.quantile(dist, 0.25)) / 100.0),
+            "p75_bs": buy_now * (1.0 + float(np.quantile(dist, 0.75)) / 100.0),
+            "p90_bs": buy_now * (1.0 + float(np.quantile(dist, 0.90)) / 100.0),
+            "prob_subida_pct": prob_sub,
+            "hit_rate_pct": float(m["hit_rate_pct"]),
+            "mae_pct": float(m["mae_pct"]),
+            "n_oos": int(m["n_oos"]),
+            "dir": d_key,
+            "texto": d_txt,
+            "beta": m["beta"],
+        }
+
+    h24 = _pack_horizon(m24)
+    h48 = _pack_horizon(m48)
+
+    # Microestructura del libro BDV (acotada a ±0.20%)
+    presion_libro = 0.0
+    if muestra_primaria is not None:
+        buy_liq = _safe(muestra_primaria.get("p2p_buy_liq10_usdt"))
+        sell_liq = _safe(muestra_primaria.get("p2p_sell_liq10_usdt"))
+        if buy_liq + sell_liq > 0:
+            # Más liquidez en anuncios de compra (sell_liq) implica demanda fuerte de USDT
+            presion_libro += ((sell_liq - buy_liq) / (sell_liq + buy_liq)) * 0.12
+        best_b = _safe(muestra_primaria.get("p2p_buy_best"))
+        vwap_b = _safe(muestra_primaria.get("p2p_buy_vwap"))
+        if best_b > 0 and vwap_b > 0:
+            presion_libro += ((vwap_b - best_b) / best_b) * 100.0 * 0.5
+        presion_libro = max(-0.20, min(0.20, presion_libro))
+    feat_now["presion_libro"] = presion_libro
+
+    # Horizonte corto (6-12h) usando perfil horario intradía + presión del libro
+    def _h_delta(h_list: list[int]) -> float:
+        if ph_df.empty or "buy_delta_media" not in ph_df.columns:
+            return 0.0
+        sub = ph_df[ph_df["hora"].isin(h_list)]["buy_delta_media"].dropna()
+        return float(sub.mean()) if not sub.empty else 0.0
+
+    delta_ahora = _h_delta([hora_act])
+    if hora_act < 15:
+        corto_ventana = "Hoy en la tarde (3–6 PM)"
+        corto_pct = (_h_delta([16, 17]) - delta_ahora) + presion_libro
+    else:
+        corto_ventana = "Mañana temprano (8–10 AM)"
+        corto_pct = (_h_delta([8, 9, 10]) - delta_ahora) + 0.35 * h24["pred_pct"] + presion_libro
+
+    if corto_pct >= 0.18:
+        corto_dir, corto_txt = "sube", "📈 Tiende a subir"
+    elif corto_pct <= -0.12:
+        corto_dir, corto_txt = "baja", "📉 Puede bajar un poco"
+    else:
+        corto_dir, corto_txt = "estable", "➡️ Estable"
+
+    corto = {
+        "ventana": corto_ventana,
+        "cambio_pct": float(corto_pct),
+        "precio_bs": buy_now * (1.0 + corto_pct / 100.0),
+        "dir": corto_dir,
+        "texto": corto_txt,
+    }
+
+    # Razones cotidianas (sin tecnicismos)
+    motivos: list[str] = []
+    if feat_now["p2p_mom1"] >= 0.5:
+        motivos.append("El USDT viene agarrando impulso al alza desde ayer.")
+    elif feat_now["p2p_mom1"] <= -0.5:
+        motivos.append("El precio viene cediendo un poco desde ayer.")
+    if feat_now["p2p_mom3"] >= 2.0:
+        motivos.append("Ya acumula varios días subiendo y suele tomar un respiro.")
+    if feat_now["bcv_mom3"] >= 1.2:
+        motivos.append("El BCV ha subido rápido estos días y eso suele frenar al paralelo.")
+    if feat_now["z_br"] <= -0.8:
+        motivos.append("El paralelo está pegado al BCV y normalmente vuelve a despegarse.")
+    elif feat_now["z_br"] >= 1.0:
+        motivos.append("La brecha frente al BCV está estirada y tiende a calmarse.")
+    if hora_act < 15:
+        motivos.append("En la tarde suele haber más gente buscando refugio en USDT.")
+    else:
+        motivos.append("En la mañana (8–10 AM) suele aparecer más oferta de venta.")
+    if presion_libro >= 0.06:
+        motivos.append("Hay buena presión de compra en Banco de Venezuela.")
+    elif presion_libro <= -0.06:
+        motivos.append("Hay más gente ofreciendo vender USDT en Banco de Venezuela.")
+    motivos = motivos[:3]
+
+    # Historial reciente de 14 días para graficar
+    hist_tail = full_d.tail(14)[["p2p", "bcv"]].dropna().copy()
+    hist_fechas = [d.strftime("%Y-%m-%d") for d in hist_tail.index]
+    hist_p2p = [float(v) for v in hist_tail["p2p"].tolist()]
+    hist_bcv = [float(v) for v in hist_tail["bcv"].tolist()]
+
+    out = {
+        "ok": True,
+        "ts_vet": ts_vet_now,
+        "hora_vet": hora_act,
+        "bcv": bcv_now,
+        "precio_base_bs": buy_now,
+        "precio_venta_bs": sell_now,
+        "corto": corto,
+        "h24": h24,
+        "h48": h48,
+        "features": feat_now,
+        "motivos_simples": motivos,
+        "hist_14d": {"fechas": hist_fechas, "p2p": hist_p2p, "bcv": hist_bcv},
+    }
+    out["consejo_simple"] = _generar_consejo_simple("neutral", out, hora_act)
+    return out
+
+
+def generar_grafica_pronostico(
+    dias_hist: int = 14,
+    tier_usd: float = 500.0,
+    muestra_primaria: dict[str, Any] | None = None,
+    db_path: str = DB_PATH,
+) -> io.BytesIO:
+    """Genera gráfico limpio de 1 panel con los últimos días y cono proyectado a +24h y +48h."""
+    pron = calcular_pronostico_usdt(muestra_primaria=muestra_primaria, tier_usd=tier_usd, db_path=db_path)
+    fig, ax = plt.subplots(figsize=(10, 5.5), dpi=150)
+
+    if not pron.get("ok"):
+        ax.text(0.5, 0.5, "Sin datos suficientes para pronóstico", ha="center", va="center")
+    else:
+        hist = pron["hist_14d"]
+        fechas = [pd.Timestamp(f) for f in hist["fechas"]][-dias_hist:]
+        p2p = hist["p2p"][-dias_hist:]
+        bcv = hist["bcv"][-dias_hist:]
+        f_hoy = fechas[-1]
+        p_hoy = float(pron["precio_base_bs"])
+        p2p[-1] = p_hoy
+
+        f_fut = [f_hoy, f_hoy + pd.Timedelta(days=1), f_hoy + pd.Timedelta(days=2)]
+        h24, h48 = pron["h24"], pron["h48"]
+        y_mid = [p_hoy, h24["precio_bs"], h48["precio_bs"]]
+        y_p25 = [p_hoy, h24["p25_bs"], h48["p25_bs"]]
+        y_p75 = [p_hoy, h24["p75_bs"], h48["p75_bs"]]
+        y_p10 = [p_hoy, h24["p10_bs"], h48["p10_bs"]]
+        y_p90 = [p_hoy, h24["p90_bs"], h48["p90_bs"]]
+
+        ax.plot(fechas, bcv, color="#2563eb", lw=1.8, ls=":", label="BCV Oficial (Bs)")
+        ax.plot(fechas, p2p, color="#111827", lw=2.2, marker="o", ms=3.5, label="USDT Compra (Bs)")
+        color_proj = "#16a34a" if h24["dir"] == "sube" else ("#ea580c" if h24["dir"] == "baja" else "#64748b")
+        ax.plot(f_fut, y_mid, color=color_proj, lw=2.4, ls="--", marker="o", ms=5, label="Proyección estimada")
+        ax.fill_between(f_fut, y_p25, y_p75, color=color_proj, alpha=0.25, label="Rango más probable")
+        ax.fill_between(f_fut, y_p10, y_p90, color=color_proj, alpha=0.10, label="Rango amplio")
+
+        ax.scatter([f_hoy], [p_hoy], color="#1d4ed8", s=65, zorder=5)
+        ax.annotate(
+            f"Hoy\n{p_hoy:,.0f} Bs",
+            xy=(f_hoy, p_hoy),
+            xytext=(-12, 14),
+            textcoords="offset points",
+            fontsize=8.5,
+            fontweight="bold",
+            ha="right",
+            bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cbd5e1", alpha=0.9),
+        )
+        ax.annotate(
+            f"+48h\n~{h48['precio_bs']:,.0f} Bs",
+            xy=(f_fut[-1], h48["precio_bs"]),
+            xytext=(6, 0),
+            textcoords="offset points",
+            fontsize=8.5,
+            fontweight="bold",
+            va="center",
+            color=color_proj,
+        )
+
+        ax.set_title("Pronóstico USDT / Bs (Próximas 24 a 48 horas)", fontsize=13, fontweight="bold")
+        ax.set_ylabel("Bolívares por 1 USDT")
+        ax.grid(True, ls="--", alpha=0.35)
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m"))
+        ax.legend(loc="best", fontsize=8.5)
+        fig.autofmt_xdate()
+
+    plt.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
 def evaluar_senal_actual(
     muestras_actuales: list[dict[str, Any]] | None = None,
     tier_primary: float | None = None,
@@ -736,6 +1121,11 @@ def evaluar_senal_actual(
     if prim and sec and prim.get("p2p_sell_median") and sec.get("p2p_sell_median"):
         ahorro_bloque_venta_ves = prim["p2p_sell_median"] - sec["p2p_sell_median"]
 
+    pron = calcular_pronostico_usdt(muestra_primaria=prim, tier_usd=tier_primary, db_path=db_path)
+    consejo_simple = _generar_consejo_simple(accion, pron, hora_act)
+    if pron.get("ok"):
+        pron["consejo_simple"] = consejo_simple
+
     return {
         "ok": True,
         "ts_vet": prim["ts_vet"],
@@ -762,6 +1152,8 @@ def evaluar_senal_actual(
         "accion": accion,
         "prox_compra": _proxima_ventana_sugerida(hora_act, perfil_h, "compra"),
         "prox_venta": _proxima_ventana_sugerida(hora_act, perfil_h, "venta"),
+        "pronostico": pron,
+        "consejo_simple": consejo_simple,
     }
 
 
@@ -1257,6 +1649,29 @@ def generar_excel_estadistico(
     if df_comp.empty:
         df_comp = pd.DataFrame({"Info": ["Aún sin pares comparativos 500$ vs 50$"]})
 
+    pron = (senal.get("pronostico") if senal.get("ok") else None) or calcular_pronostico_usdt(tier_usd=tier_usd, db_path=db_path)
+    pron_rows: list[dict[str, Any]] = []
+    if pron.get("ok"):
+        c = pron["corto"]
+        pron_rows.append({"Seccion": "Horizonte", "Variable": f"Corto ({c['ventana']})", "Valor": f"{c['texto']} ({c['cambio_pct']:+.3f}% -> {c['precio_bs']:.2f} Bs)"})
+        for lbl, h in [("24h (+1 día)", pron["h24"]), ("48h (+2 días)", pron["h48"])]:
+            pron_rows += [
+                {"Seccion": lbl, "Variable": "Dirección", "Valor": h["texto"]},
+                {"Seccion": lbl, "Variable": "Cambio proyectado (%)", "Valor": round(h["pred_pct"], 4)},
+                {"Seccion": lbl, "Variable": "Precio estimado (Bs)", "Valor": round(h["precio_bs"], 2)},
+                {"Seccion": lbl, "Variable": "Banda P25 - P75 (Bs)", "Valor": f"{h['p25_bs']:.2f} - {h['p75_bs']:.2f}"},
+                {"Seccion": lbl, "Variable": "Banda P10 - P90 (Bs)", "Valor": f"{h['p10_bs']:.2f} - {h['p90_bs']:.2f}"},
+                {"Seccion": lbl, "Variable": "Probabilidad subida (%)", "Valor": round(h["prob_subida_pct"], 1)},
+                {"Seccion": lbl, "Variable": "Hit-Rate OOS (%)", "Valor": round(h["hit_rate_pct"], 1)},
+                {"Seccion": lbl, "Variable": "MAE OOS (%)", "Valor": round(h["mae_pct"], 3)},
+                {"Seccion": lbl, "Variable": "Días OOS evaluados", "Valor": h["n_oos"]},
+            ]
+            for bk, bv in h["beta"].items():
+                pron_rows.append({"Seccion": f"Pesos {lbl}", "Variable": bk, "Valor": round(bv, 5)})
+        for fk, fv in pron["features"].items():
+            pron_rows.append({"Seccion": "Variables Hoy", "Variable": fk, "Valor": round(fv, 4)})
+    df_pron = pd.DataFrame(pron_rows) if pron_rows else pd.DataFrame({"Info": ["Sin pronóstico disponible"]})
+
     hojas: list[tuple[str, pd.DataFrame]] = [
         ("1_Resumen_Actual", df_resumen),
         ("2_Datos_BDV_500_50", df_propio if not df_propio.empty else pd.DataFrame({"Info": ["Sin muestras propias aún"]})),
@@ -1266,7 +1681,16 @@ def generar_excel_estadistico(
         ("6_Fechas_Mes_1_31", pdom),
         ("7_Matriz_Dia_x_Hora", df_matriz),
         ("8_Comparativa_500_vs_50", df_comp),
+        ("9_Pronostico_y_Modelo", df_pron),
     ]
+    log_path = BASE_DIR / "datos" / "pronosticos_log.csv"
+    if log_path.exists():
+        try:
+            df_log = pd.read_csv(log_path)
+            if not df_log.empty:
+                hojas.append(("10_Historial_Pronosticos", df_log))
+        except Exception:
+            pass
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:

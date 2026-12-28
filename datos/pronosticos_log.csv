@@ -1,0 +1,2 @@
+ts_vet,bcv,precio_compra_bs,precio_venta_bs,corto_ventana,corto_cambio_pct,corto_bs,pred_24h_pct,pred_24h_bs,rango_24h_p25_bs,rango_24h_p75_bs,prob_subida_24h_pct,direccion_24h,pred_48h_pct,pred_48h_bs,prob_subida_48h_pct,hit_rate_24h_pct
+2026-12-28T13:08:57-04:00,949.2226,1107.0,1101.5,Hoy en la tarde (3–6 PM),0.34,1110.76,1.605,1124.77,1111.89,1130.08,83.8,sube,2.345,1132.96,77.2,63.0

@@ -16,6 +16,7 @@ from analytics import (
     evaluar_senal_actual,
     generar_dashboard_temporal,
     generar_excel_estadistico,
+    generar_grafica_pronostico,
     verificar_y_registrar_alerta,
 )
 from collector import (
@@ -30,14 +31,22 @@ from collector import (
     set_alertas_activas,
 )
 
-# 3 botones principales simples
+# 4 botones principales simples (cuadrícula 2x2)
 BTN_PRECIO = "💵 Precio Ahora"
-BTN_CUANDO = "📅 Cuándo Comprar / Vender"
+BTN_PRONOSTICO = "🔮 Pronóstico"
+BTN_CUANDO = "📅 Cuándo Cambiar"
 BTN_EXCEL = "📥 Descargar Excel"
 
 # Aliases de botones antiguos (por si el usuario tiene el teclado anterior cacheado)
 ALIAS_PRECIO = {BTN_PRECIO, "📊 Tasa y Señal (500$ / 50$)"}
-ALIAS_CUANDO = {BTN_CUANDO, "⏰ Mejor Hora / Día / Mes", "📈 Tendencia y Bandas", "🔬 Estadística Detallada"}
+ALIAS_PRONOSTICO = {BTN_PRONOSTICO}
+ALIAS_CUANDO = {
+    BTN_CUANDO,
+    "📅 Cuándo Comprar / Vender",
+    "⏰ Mejor Hora / Día / Mes",
+    "📈 Tendencia y Bandas",
+    "🔬 Estadística Detallada",
+}
 ALIAS_EXCEL = {BTN_EXCEL, "📥 Exportar Paquete CSV/ZIP"}
 ALIAS_ESTADO = {"🔔 Estado y Alertas"}
 
@@ -55,8 +64,8 @@ def es_usuario_autorizado(chat_id: int | str) -> bool:
 
 def _menu_markup() -> types.ReplyKeyboardMarkup:
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.row(types.KeyboardButton(BTN_PRECIO), types.KeyboardButton(BTN_CUANDO))
-    markup.row(types.KeyboardButton(BTN_EXCEL))
+    markup.row(types.KeyboardButton(BTN_PRECIO), types.KeyboardButton(BTN_PRONOSTICO))
+    markup.row(types.KeyboardButton(BTN_CUANDO), types.KeyboardButton(BTN_EXCEL))
     return markup
 
 
@@ -116,9 +125,53 @@ def _fmt_senal_html(senal: dict[str, Any]) -> str:
             f"Venta {sec['p2p_sell_median']:,.2f} Bs)</i>"
         )
 
+    pron = senal.get("pronostico") or {}
+    if pron.get("ok"):
+        c = pron["corto"]
+        h24 = pron["h24"]
+        lineas += [
+            "",
+            "🔮 <b>Pronóstico:</b>",
+            f"• {c['ventana']}: <b>{c['texto']}</b> (~{c['precio_bs']:,.0f} Bs)",
+            f"• Próximas 24–48h: <b>{h24['texto']}</b> (~{h24['p25_bs']:,.0f} – {h24['p75_bs']:,.0f} Bs)",
+            f"👉 {senal.get('consejo_simple') or pron.get('consejo_simple', '')}",
+        ]
+    else:
+        lineas += [
+            "",
+            "⏰ Mejor hora habitual: <b>Comprar 8–11 AM</b> | <b>Vender 3–6 PM</b>",
+        ]
+    return "\n".join(lineas)
+
+
+def _fmt_pronostico_html(senal: dict[str, Any]) -> str:
+    """Resumen corto y entendible del pronóstico para el botón 🔮 Pronóstico / /pronostico."""
+    pron = senal.get("pronostico") or {}
+    if not pron.get("ok"):
+        return "❌ No hay datos suficientes para generar el pronóstico ahora."
+
+    c = pron["corto"]
+    h24 = pron["h24"]
+    h48 = pron["h48"]
+    motivos = pron.get("motivos_simples") or []
+    consejo = senal.get("consejo_simple") or pron.get("consejo_simple", "")
+
+    lineas = [
+        "<b>🔮 Pronóstico USDT / Bs</b>",
+        f"Precio actual compra: <b>{pron['precio_base_bs']:,.2f} Bs</b>",
+        "",
+        f"• <b>{c['ventana']}:</b> {c['texto']} (~{c['precio_bs']:,.0f} Bs)",
+        f"• <b>Mañana (24h):</b> {h24['texto']} (~{h24['p25_bs']:,.0f} – {h24['p75_bs']:,.0f} Bs)",
+        f"• <b>Pasado mañana (48h):</b> {h48['texto']} (~{h48['p25_bs']:,.0f} – {h48['p75_bs']:,.0f} Bs)",
+    ]
+    if motivos:
+        lineas += ["", "<b>¿Por qué?</b>"]
+        for m in motivos:
+            lineas.append(f"• {m}")
     lineas += [
         "",
-        "⏰ Mejor hora habitual: <b>Comprar 8–11 AM</b> | <b>Vender 3–6 PM</b>",
+        f"👉 <b>Consejo:</b> {consejo}",
+        f"<i>Acierto histórico: ~{h24['hit_rate_pct']:.0f}% (referencia orientativa).</i>",
     ]
     return "\n".join(lineas)
 
@@ -189,6 +242,21 @@ def _registrar_handlers(b: telebot.TeleBot) -> None:
         set_alertas_activas(nuevo)
         estado = "ACTIVADAS 🔔" if nuevo else "PAUSADAS 🔕"
         b.reply_to(message, f"Alertas automáticas: <b>{estado}</b>", reply_markup=_menu_markup())
+
+    @b.message_handler(commands=["pronostico"])
+    @b.message_handler(func=lambda m: (m.text or "") in ALIAS_PRONOSTICO)
+    def handle_pronostico(message: Any) -> None:
+        if not es_usuario_autorizado(message.chat.id):
+            return
+        muestras = recolectar_muestra()
+        if not muestras:
+            b.send_message(message.chat.id, "❌ No se pudo consultar la tasa ahora.", reply_markup=_menu_markup())
+            return
+        senal = evaluar_senal_actual(muestras_actuales=muestras)
+        cfg = get_env_config()
+        buf = generar_grafica_pronostico(tier_usd=cfg["primary_usd"], muestra_primaria=senal.get("primary"))
+        b.send_photo(message.chat.id, buf, caption="🔮 Pronóstico USDT / Bs (próximas 24 a 48 horas)")
+        b.send_message(message.chat.id, _fmt_pronostico_html(senal), reply_markup=_menu_markup())
 
     @b.message_handler(func=lambda m: (m.text or "") in ALIAS_PRECIO)
     def handle_precio(message: Any) -> None:

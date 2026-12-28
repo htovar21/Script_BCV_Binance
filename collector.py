@@ -31,6 +31,7 @@ DB_PATH = str(BASE_DIR / "monitor.db")
 LEGACY_CSV_PATH = str(BASE_DIR / "historial.csv")
 DATOS_DIR = BASE_DIR / "datos"
 PROPIO_CSV_PATH = DATOS_DIR / "cotizaciones_bdv.csv"
+PRONOSTICOS_CSV_PATH = DATOS_DIR / "pronosticos_log.csv"
 BUNDLED_ESTADO_JSON_PATH = DATOS_DIR / "estado_bot.json"
 ESTADO_JSON_PATH = BUNDLED_ESTADO_JSON_PATH
 RAW_BDV_CSV_URL = "https://raw.githubusercontent.com/htovar21/Script_BCV_Binance/main/datos/cotizaciones_bdv.csv"
@@ -512,6 +513,59 @@ def _append_historial_csv(muestra: dict[str, Any], dt_vet: datetime.datetime) ->
         if not existe:
             f.write("Fecha,BCV,Binance,Brecha_Porcentaje,Factor\n")
         f.write(f"{fecha_txt},{bcv},{price_ref},{brecha:.2f},{factor:.4f}\n")
+
+
+def registrar_pronostico_csv(pron: dict[str, Any]) -> bool:
+    """Guarda 1 fila por hora en datos/pronosticos_log.csv para auditar precisión real (no-op en Vercel)."""
+    if IS_SERVERLESS or not pron or not pron.get("ok"):
+        return False
+    ts_vet = str(pron.get("ts_vet") or "")
+    hora_key = ts_vet[:13]
+    if PRONOSTICOS_CSV_PATH.exists():
+        try:
+            lines = [ln for ln in PRONOSTICOS_CSV_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(lines) > 1 and lines[-1].startswith(hora_key):
+                return False
+        except Exception:
+            pass
+
+    c = pron["corto"]
+    h24 = pron["h24"]
+    h48 = pron["h48"]
+    cols = [
+        "ts_vet", "bcv", "precio_compra_bs", "precio_venta_bs",
+        "corto_ventana", "corto_cambio_pct", "corto_bs",
+        "pred_24h_pct", "pred_24h_bs", "rango_24h_p25_bs", "rango_24h_p75_bs",
+        "prob_subida_24h_pct", "direccion_24h",
+        "pred_48h_pct", "pred_48h_bs", "prob_subida_48h_pct", "hit_rate_24h_pct",
+    ]
+    row = {
+        "ts_vet": ts_vet,
+        "bcv": round(float(pron["bcv"]), 4),
+        "precio_compra_bs": round(float(pron["precio_base_bs"]), 2),
+        "precio_venta_bs": round(float(pron["precio_venta_bs"]), 2),
+        "corto_ventana": c["ventana"],
+        "corto_cambio_pct": round(float(c["cambio_pct"]), 3),
+        "corto_bs": round(float(c["precio_bs"]), 2),
+        "pred_24h_pct": round(float(h24["pred_pct"]), 3),
+        "pred_24h_bs": round(float(h24["precio_bs"]), 2),
+        "rango_24h_p25_bs": round(float(h24["p25_bs"]), 2),
+        "rango_24h_p75_bs": round(float(h24["p75_bs"]), 2),
+        "prob_subida_24h_pct": round(float(h24["prob_subida_pct"]), 1),
+        "direccion_24h": h24["dir"],
+        "pred_48h_pct": round(float(h48["pred_pct"]), 3),
+        "pred_48h_bs": round(float(h48["precio_bs"]), 2),
+        "prob_subida_48h_pct": round(float(h48["prob_subida_pct"]), 1),
+        "hit_rate_24h_pct": round(float(h24["hit_rate_pct"]), 1),
+    }
+    DATOS_DIR.mkdir(parents=True, exist_ok=True)
+    existe = PRONOSTICOS_CSV_PATH.exists() and PRONOSTICOS_CSV_PATH.stat().st_size > 0
+    with PRONOSTICOS_CSV_PATH.open("a", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        if not existe:
+            w.writeheader()
+        w.writerow(row)
+    return True
 
 
 def recolectar_muestra(
