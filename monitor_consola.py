@@ -21,6 +21,7 @@ from analytics import (
     calcular_perfil_horario,
     calcular_perfil_mensual,
     evaluar_senal_actual,
+    generar_excel_estadistico,
     generar_paquete_exportacion_zip,
 )
 from collector import (
@@ -166,9 +167,9 @@ def main() -> None:
     parser.add_argument(
         "--export",
         nargs="?",
-        const="reporte_estadistico_usdt_ves.zip",
+        const="analisis_estadistico_usdt_ves.xlsx",
         default=None,
-        help="Exporta paquete ZIP con 7 CSVs + reporte Markdown.",
+        help="Exporta Excel multi-pestaña (.xlsx) o paquete CSV (.zip si termina en .zip).",
     )
     args = parser.parse_args()
 
@@ -192,10 +193,13 @@ def main() -> None:
         return
 
     if args.export is not None:
-        buf = generar_paquete_exportacion_zip(tier_usd=cfg["primary_usd"], tier_secondary=cfg["secondary_usd"])
         out_path = Path(args.export)
+        if out_path.suffix.lower() == ".zip":
+            buf = generar_paquete_exportacion_zip(tier_usd=cfg["primary_usd"], tier_secondary=cfg["secondary_usd"])
+        else:
+            buf = generar_excel_estadistico(tier_usd=cfg["primary_usd"], tier_secondary=cfg["secondary_usd"])
         out_path.write_bytes(buf.getvalue())
-        print(f"[+] Exportado paquete ZIP en: {out_path.resolve()} ({out_path.stat().st_size:,} bytes)")
+        print(f"[+] Exportado archivo estadístico en: {out_path.resolve()} ({out_path.stat().st_size:,} bytes)")
         return
 
     muestras = recolectar_muestra()

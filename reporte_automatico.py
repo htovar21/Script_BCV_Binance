@@ -171,56 +171,53 @@ def main() -> None:
         print("[!] TELEGRAM_TOKEN o TELEGRAM_CHAT_ID no configurados; solo se guardaron datos.")
         return
 
-    # 1. Alerta estadística proactiva 24/7 (con cooldown de 4h persistido en estado_bot.json)
+    # 1. Alerta proactiva 24/7 (con cooldown de 4h persistido en estado_bot.json)
     alerta = verificar_y_registrar_alerta(senal, registrar=True)
+    alerta_enviada = False
     if alerta:
         try:
             bot_instance.send_message(chat_id, alerta)
-            print("[+] Alerta estadística enviada por Telegram.")
+            alerta_enviada = True
+            print("[+] Alerta enviada por Telegram.")
         except Exception as e:
             print(f"[!] Error enviando alerta por Telegram: {e}")
 
-    # 2. Reporte periódico inteligente (sin spam)
+    # 2. Reporte periódico minimalista (sin duplicar si ya salió alerta en este ciclo)
     estado = leer_estado_bot()
     ahora_v = now_vet()
+    now_u_str = datetime.datetime.now(UTC_TZ).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     event_name = os.getenv("GITHUB_EVENT_NAME", "")
     input_dash = os.getenv("INPUT_ENVIAR_DASHBOARD", "false").strip().lower() in ("1", "true", "si", "yes")
     es_manual = args.forzar_reporte or event_name == "workflow_dispatch"
     mins_ult = _minutos_desde(estado.get("ultimo_reporte_utc", ""))
 
-    enviar_reporte = es_manual or (6 <= ahora_v.hour <= 23 and mins_ult >= 50.0)
-    if enviar_reporte:
+    if alerta_enviada and not es_manual:
+        guardar_estado_bot({"ultimo_reporte_utc": now_u_str})
+        print("[i] Alerta enviada; se omite reporte adicional para no duplicar.")
+    elif es_manual or (6 <= ahora_v.hour <= 23 and mins_ult >= 50.0):
         try:
             bot_instance.send_message(chat_id, bot_app._fmt_senal_html(senal))
-            guardar_estado_bot({"ultimo_reporte_utc": datetime.datetime.now(UTC_TZ).strftime("%Y-%m-%dT%H:%M:%S+00:00")})
-            print("[+] Reporte de tasas y señal enviado por Telegram.")
+            guardar_estado_bot({"ultimo_reporte_utc": now_u_str})
+            print("[+] Reporte minimalista enviado por Telegram.")
         except Exception as e:
             print(f"[!] Error enviando reporte por Telegram: {e}")
     else:
         print(f"[i] Datos guardados en silencio (hora VET={ahora_v.strftime('%H:%M')}, hace {mins_ult:.0f} min del último reporte).")
 
-    # 3. Dashboard temporal matutino automático (1 vez/día entre 07:30 y 10:30 VET) o si fue pedido manualmente
-    fecha_hoy = ahora_v.strftime("%Y-%m-%d")
-    en_ventana_matutina = (
-        (ahora_v.hour == 7 and ahora_v.minute >= 30)
-        or ahora_v.hour in (8, 9)
-        or (ahora_v.hour == 10 and ahora_v.minute <= 30)
-    )
-    enviar_dash = (es_manual and input_dash) or (
-        not es_manual and en_ventana_matutina and estado.get("ultimo_dashboard_fecha") != fecha_hoy
-    )
-    if enviar_dash:
+    # 3. Dashboard visual solo cuando se solicita explícitamente (mantiene el chat diario limpio)
+    if es_manual and input_dash:
+        fecha_hoy = ahora_v.strftime("%Y-%m-%d")
         try:
             buf = generar_dashboard_temporal(tier_usd=cfg["primary_usd"])
             bot_instance.send_photo(
                 chat_id,
                 buf,
-                caption=f"⏰ Mapa estadístico actualizado ({fecha_hoy} VET) — Hora, Día, Mes y Matriz 7×24.",
+                caption=f"📅 Guía visual: ¿Cuándo conviene comprar o vender? ({fecha_hoy})",
             )
             guardar_estado_bot({"ultimo_dashboard_fecha": fecha_hoy})
-            print("[+] Dashboard estadístico visual enviado por Telegram.")
+            print("[+] Guía visual enviada por Telegram.")
         except Exception as e:
-            print(f"[!] Error enviando dashboard visual: {e}")
+            print(f"[!] Error enviando guía visual: {e}")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ monitor.db
 monitor.db-wal
 monitor.db-shm
 *.zip
+*.xlsx
 
 # Python basura y caché
 __pycache__/

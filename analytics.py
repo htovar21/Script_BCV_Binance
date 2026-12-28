@@ -707,32 +707,36 @@ def verificar_y_registrar_alerta(
         if reciente:
             return None
 
-    icono = "🟢" if tipo == "COMPRA" else "🟠"
-    verbo = "COMPRAR USDT (barato)" if tipo == "COMPRA" else "VENDER USDT (alto)"
     eq = senal.get("eq_primary") or {}
-    linea_eq = ""
-    if tipo == "VENTA" and eq.get("usdt_vender_para_cubrir"):
-        linea_eq = (
-            f"\n💰 Para cubrir <b>{eq['tier_usd']:.0f}$ BCV</b> ({eq['ves_a_bcv']:,.0f} VES): "
-            f"<b>{eq['usdt_vender_para_cubrir']:.2f} USDT</b> "
-            f"(ahorro: <b>{eq['ahorro_usdt_cubrir']:.2f} USDT</b>)"
+    if tipo == "COMPRA":
+        linea_eq = ""
+        if eq.get("usdt_comprar_con_ves"):
+            linea_eq = (
+                f"\n\n💡 Con <b>{eq['tier_usd']:.0f}$ a BCV</b> ({eq['ves_a_bcv']:,.0f} Bs) "
+                f"compras <b>{eq['usdt_comprar_con_ves']:.2f} USDT</b>."
+            )
+        mensaje = (
+            "🟢 <b>OPORTUNIDAD: BUEN MOMENTO PARA COMPRAR USDT</b>\n"
+            "El precio bajó respecto al promedio de los últimos 15 días.\n\n"
+            f"💵 Comprar USDT: <b>{precio:,.2f} Bs</b> (BDV)\n"
+            f"🏛 BCV: <b>{senal['bcv']:,.2f} Bs</b> | Brecha: <b>{brecha:.1f}%</b>"
+            f"{linea_eq}"
         )
-    elif tipo == "COMPRA" and eq.get("usdt_comprar_con_ves"):
-        linea_eq = (
-            f"\n💰 Con <b>{eq['tier_usd']:.0f}$ BCV</b> ({eq['ves_a_bcv']:,.0f} VES) compras: "
-            f"<b>{eq['usdt_comprar_con_ves']:.2f} USDT</b>"
+    else:
+        linea_eq = ""
+        if eq.get("usdt_vender_para_cubrir"):
+            linea_eq = (
+                f"\n\n💡 Para cubrir <b>{eq['tier_usd']:.0f}$ a BCV</b> ({eq['ves_a_bcv']:,.0f} Bs) "
+                f"solo vendes <b>{eq['usdt_vender_para_cubrir']:.2f} USDT</b> "
+                f"(ahorras <b>{eq['ahorro_usdt_cubrir']:.2f}$</b>)."
+            )
+        mensaje = (
+            "🟠 <b>OPORTUNIDAD: BUEN MOMENTO PARA VENDER USDT</b>\n"
+            "El precio subió respecto al promedio de los últimos 15 días.\n\n"
+            f"💰 Vender USDT: <b>{precio:,.2f} Bs</b> (BDV)\n"
+            f"🏛 BCV: <b>{senal['bcv']:,.2f} Bs</b> | Brecha: <b>{brecha:.1f}%</b>"
+            f"{linea_eq}"
         )
-
-    mensaje = (
-        f"{icono} <b>ALERTA ESTADÍSTICA: {verbo}</b>\n"
-        f"🏦 {prim['pay_type']} | Ticket: <b>{prim['tier_usd']:.0f}$ BCV</b>\n"
-        f"📅 {senal['ts_vet'][:16].replace('T', ' ')} VET ({senal['dia_nombre']})\n\n"
-        f"• BCV ({senal['bcv_fuente']}): <b>{senal['bcv']:,.2f} VES</b>\n"
-        f"• P2P {tipo.title()} Mediana: <b>{precio:,.2f} VES</b>\n"
-        f"• Brecha actual: <b>{brecha:.2f}%</b> (Media 15d: {s15['media']:.2f}%)\n"
-        f"• Percentil 15d: <b>P{percentil:.0f}</b> | Z-score: <b>{zscore:+.2f}</b>"
-        f"{linea_eq}"
-    )
 
     if registrar:
         now_u = datetime.datetime.now(UTC_TZ)
@@ -774,7 +778,7 @@ def generar_dashboard_temporal(tier_usd: float = 500.0, db_path: str = DB_PATH) 
     plt.rcParams.update({"font.size": 9})
     fig, axes = plt.subplots(2, 2, figsize=(14, 10), dpi=150)
     fig.suptitle(
-        "Mapa Estadístico de Oportunidad USDT/VES (Venezuela UTC-4 | Desestacionalizado)",
+        "Guía Visual: ¿Cuándo Conviene Comprar o Vender USDT?",
         fontsize=14,
         fontweight="bold",
         y=0.98,
@@ -784,16 +788,16 @@ def generar_dashboard_temporal(tier_usd: float = 500.0, db_path: str = DB_PATH) 
     ax1 = axes[0, 0]
     if not ph.empty and ph["buy_delta_media"].notna().any():
         x = ph["hora"]
-        ax1.plot(x, ph["buy_delta_media"], marker="o", ms=4, color="#1b8a5a", lw=2, label="Compra USDT (bajo = mejor)")
-        ax1.fill_between(x, ph["buy_p25"], ph["buy_p75"], color="#1b8a5a", alpha=0.14, label="Rango IQR P25-P75 (compra)")
-        ax1.plot(x, ph["sell_delta_media"], marker="s", ms=3.5, color="#e06d1b", lw=2, label="Venta USDT (alto = mejor)")
+        ax1.plot(x, ph["buy_delta_media"], marker="o", ms=4, color="#1b8a5a", lw=2, label="Comprar (abajo = más barato)")
+        ax1.fill_between(x, ph["buy_p25"], ph["buy_p75"], color="#1b8a5a", alpha=0.14, label="Rango habitual")
+        ax1.plot(x, ph["sell_delta_media"], marker="s", ms=3.5, color="#e06d1b", lw=2, label="Vender (arriba = pagan más)")
         ax1.axhline(0, color="#555", ls="--", lw=1)
         ahora_h = now_vet().hour
-        ax1.axvline(ahora_h, color="#2563eb", ls=":", lw=1.5, label=f"Ahora ({ahora_h:02d}:00 VET)")
+        ax1.axvline(ahora_h, color="#2563eb", ls=":", lw=1.5, label=f"Ahora ({ahora_h:02d}:00)")
         ax1.set_xticks(range(0, 24, 2))
-        ax1.set_ylabel("Desviación vs media del día (%)")
-        ax1.set_xlabel("Hora del día (VET)")
-        ax1.set_title(f"1. Perfil Intradía 00–23h (n={int(ph['n_dias'].max())} días)", fontweight="bold")
+        ax1.set_ylabel("Diferencia vs promedio del día (%)")
+        ax1.set_xlabel("Hora del día (Venezuela)")
+        ax1.set_title("1. Según la Hora del Día (Abajo verde = Comprar | Arriba naranja = Vender)", fontweight="bold", fontsize=9.5)
         ax1.grid(True, ls="--", alpha=0.35)
         ax1.legend(loc="best", fontsize=7.5)
     else:
@@ -810,14 +814,14 @@ def generar_dashboard_temporal(tier_usd: float = 500.0, db_path: str = DB_PATH) 
         ax2.set_yticks(range(7))
         ax2.set_yticklabels(DIAS_CORTO)
         ax2.set_xticks(range(0, 24, 2))
-        ax2.set_xlabel("Hora del día (VET)")
-        ax2.set_title("2. Heatmap Día × Hora (Verde=Mejor Compra | Rojo=Mejor Venta)", fontweight="bold")
+        ax2.set_xlabel("Hora del día (Venezuela)")
+        ax2.set_title("2. Mapa Semana × Hora (Verde = Mejor Compra | Rojo/Naranja = Mejor Venta)", fontweight="bold", fontsize=9.5)
         ahora = now_vet()
         ax2.scatter([ahora.hour], [ahora.weekday()], marker="*", s=160, color="#1d4ed8", edgecolor="white", lw=0.8, zorder=5)
         cbar = fig.colorbar(im, ax=ax2, fraction=0.046, pad=0.04)
-        cbar.set_label("Costo rel. (%)")
+        cbar.set_label("Más barato ←  → Más caro")
     else:
-        ax2.text(0.5, 0.5, "Sin datos para matriz 7x24", ha="center", va="center")
+        ax2.text(0.5, 0.5, "Sin datos para mapa semanal", ha="center", va="center")
 
     # 3. Abajo-Izquierda: Día de la Semana (Lun-Dom)
     ax3 = axes[1, 0]
@@ -832,8 +836,8 @@ def generar_dashboard_temporal(tier_usd: float = 500.0, db_path: str = DB_PATH) 
                 offset = -0.06 if bar.get_height() < 0 else 0.04
                 va = "top" if bar.get_height() < 0 else "bottom"
                 ax3.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + offset, f"{wr:.0f}%", ha="center", va=va, fontsize=7.5, fontweight="bold")
-        ax3.set_ylabel("Brecha rel. vs MA15 (pp)")
-        ax3.set_title("3. Día de la Semana (etiqueta = Win-Rate %)", fontweight="bold")
+        ax3.set_ylabel("Diferencia vs tendencia (%)")
+        ax3.set_title("3. Según el Día de la Semana (Verde = Mejor Compra | Naranja = Mejor Venta)", fontweight="bold", fontsize=9.5)
         ax3.grid(True, axis="y", ls="--", alpha=0.35)
     else:
         ax3.text(0.5, 0.5, "Sin datos diarios suficientes", ha="center", va="center")
@@ -849,9 +853,9 @@ def generar_dashboard_temporal(tier_usd: float = 500.0, db_path: str = DB_PATH) 
         ax4.axvline(15, color="#2563eb", ls=":", lw=1.2, label="Quincena (15)")
         ax4.axvline(30, color="#7c3aed", ls=":", lw=1.2, label="Fin de mes (30)")
         ax4.set_xticks(range(1, 32, 2))
-        ax4.set_xlabel("Día del mes (1–31)")
-        ax4.set_ylabel("Brecha rel. vs MA15 (pp)")
-        ax4.set_title("4. Estacionalidad por Fecha del Mes (1–31)", fontweight="bold")
+        ax4.set_xlabel("Día del mes (1 al 31)")
+        ax4.set_ylabel("Diferencia vs tendencia (%)")
+        ax4.set_title("4. Según el Día del Mes (1 al 31)", fontweight="bold", fontsize=9.5)
         ax4.grid(True, axis="y", ls="--", alpha=0.35)
         ax4.legend(loc="best", fontsize=7.5)
     else:
@@ -1029,6 +1033,131 @@ def generar_resumen_markdown(
         ]
 
     return "\n".join(lineas) + "\n"
+
+
+def _limpiar_tz_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Convierte columnas datetime con zona horaria a texto/naive para compatibilidad con openpyxl."""
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_datetime64tz_dtype(out[col]):
+            out[col] = out[col].dt.strftime("%Y-%m-%d %H:%M:%S")
+    return out
+
+
+def _autoajustar_columnas_excel(ws: Any) -> None:
+    from openpyxl.utils import get_column_letter
+
+    for col_idx, col_cells in enumerate(ws.columns, start=1):
+        max_len = 0
+        for cell in col_cells:
+            val = cell.value
+            if val is not None:
+                s = str(val)
+                if len(s) > max_len:
+                    max_len = len(s)
+        ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 3, 10), 34)
+
+
+def generar_excel_estadistico(
+    tier_usd: float | None = None,
+    tier_secondary: float | None = None,
+    db_path: str = DB_PATH,
+) -> io.BytesIO:
+    """Genera un archivo Excel (.xlsx) en memoria con 8 pestañas estadísticas completas."""
+    cfg = get_env_config()
+    tier_usd = float(tier_usd if tier_usd is not None else cfg["primary_usd"])
+    tier_secondary = float(tier_secondary if tier_secondary is not None else cfg["secondary_usd"])
+
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        df_propio = pd.read_sql_query(
+            "SELECT * FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC",
+            conn,
+        )
+        counts = conn.execute(
+            "SELECT origen, COUNT(*) AS n, MIN(ts_vet) AS desde, MAX(ts_vet) AS hasta "
+            "FROM cotizaciones GROUP BY origen ORDER BY origen"
+        ).fetchall()
+
+    senal = evaluar_senal_actual(tier_primary=tier_usd, tier_secondary=tier_secondary, db_path=db_path)
+    ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
+    pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    ciclos, pdom = calcular_perfil_mensual(tier_usd=tier_usd, db_path=db_path)
+    mat = calcular_matriz_dia_hora(tier_usd=tier_usd, db_path=db_path)
+    comp = calcular_comparativa_tiers(tier_a=tier_usd, tier_b=tier_secondary, db_path=db_path)
+
+    resumen_rows: list[dict[str, Any]] = [
+        {"Metrica": "Fecha reporte (VET)", "Valor": now_vet().strftime("%Y-%m-%d %H:%M:%S")},
+        {"Metrica": "Método P2P", "Valor": ", ".join(cfg["pay_types"])},
+        {"Metrica": "Ticket principal (USD a BCV)", "Valor": tier_usd},
+        {"Metrica": "Ticket secundario (USD a BCV)", "Valor": tier_secondary},
+    ]
+    if senal.get("ok"):
+        prim = senal["primary"]
+        resumen_rows += [
+            {"Metrica": "Señal actual", "Valor": senal["clasificacion"]},
+            {"Metrica": "Score Compra (0-100)", "Valor": round(senal["score_compra"], 2)},
+            {"Metrica": "Score Venta (0-100)", "Valor": round(senal["score_venta"], 2)},
+            {"Metrica": "BCV actual (Bs)", "Valor": senal["bcv"]},
+            {"Metrica": "P2P Compra Mediana (Bs)", "Valor": prim.get("p2p_buy_median")},
+            {"Metrica": "P2P Venta Mediana (Bs)", "Valor": prim.get("p2p_sell_median")},
+            {"Metrica": "P2P Compra VWAP (Bs)", "Valor": prim.get("p2p_buy_vwap")},
+            {"Metrica": "P2P Venta VWAP (Bs)", "Valor": prim.get("p2p_sell_vwap")},
+            {"Metrica": "Spread (%)", "Valor": prim.get("spread_pct")},
+            {"Metrica": "Brecha Compra (%)", "Valor": prim.get("brecha_buy_pct")},
+            {"Metrica": "Brecha Venta (%)", "Valor": prim.get("brecha_sell_pct")},
+            {"Metrica": "Factor Venta (BCV/P2P)", "Valor": prim.get("factor_sell")},
+        ]
+        for w in ("15d", "30d"):
+            sw = senal["stats_ventanas"].get(w)
+            if sw:
+                resumen_rows += [
+                    {"Metrica": f"{w} Media brecha (%)", "Valor": round(sw["media"], 4)},
+                    {"Metrica": f"{w} Mediana brecha (%)", "Valor": round(sw["mediana"], 4)},
+                    {"Metrica": f"{w} Desv. estándar (%)", "Valor": round(sw["std"], 4)},
+                    {"Metrica": f"{w} Percentil 15 (%)", "Valor": round(sw["p15"], 4)},
+                    {"Metrica": f"{w} Percentil 85 (%)", "Valor": round(sw["p85"], 4)},
+                    {"Metrica": f"{w} Percentil compra actual", "Valor": round(sw["pct_buy"], 2)},
+                    {"Metrica": f"{w} Percentil venta actual", "Valor": round(sw["pct_sell"], 2)},
+                    {"Metrica": f"{w} Z-score compra", "Valor": round(sw["z_buy"], 3)},
+                    {"Metrica": f"{w} Z-score venta", "Valor": round(sw["z_sell"], 3)},
+                ]
+    for r in counts:
+        resumen_rows.append(
+            {
+                "Metrica": f"Registros fuente '{r['origen']}'",
+                "Valor": f"{int(r['n'])} ({(r['desde'] or '')[:10]} -> {(r['hasta'] or '')[:10]})",
+            }
+        )
+    df_resumen = pd.DataFrame(resumen_rows)
+
+    bm = mat.get("buy_matrix", pd.DataFrame())
+    df_matriz = bm.reset_index().rename(columns={"index": "Dia"}) if not bm.empty else pd.DataFrame({"Info": ["Sin datos"]})
+    df_comp = comp.get("df_pares", pd.DataFrame())
+    if df_comp.empty:
+        df_comp = pd.DataFrame({"Info": ["Aún sin pares comparativos 500$ vs 50$"]})
+
+    hojas: list[tuple[str, pd.DataFrame]] = [
+        ("1_Resumen_Actual", df_resumen),
+        ("2_Datos_BDV_500_50", df_propio if not df_propio.empty else pd.DataFrame({"Info": ["Sin muestras propias aún"]})),
+        ("3_Por_Hora_0_23", ph),
+        ("4_Por_Dia_Semana", pdow),
+        ("5_Ciclos_Quincenales", ciclos),
+        ("6_Fechas_Mes_1_31", pdom),
+        ("7_Matriz_Dia_x_Hora", df_matriz),
+        ("8_Comparativa_500_vs_50", df_comp),
+    ]
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for nombre, df_hoja in hojas:
+            _limpiar_tz_df(df_hoja).to_excel(writer, sheet_name=nombre[:31], index=False)
+            ws = writer.sheets[nombre[:31]]
+            ws.freeze_panes = "A2"
+            _autoajustar_columnas_excel(ws)
+
+    buf.seek(0)
+    return buf
 
 
 def generar_paquete_exportacion_zip(
