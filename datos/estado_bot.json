@@ -1,7 +1,9 @@
 {
   "alertas_activas": true,
   "last_update_id": 0,
-  "ultimas_alertas_utc": {},
-  "ultimo_reporte_utc": "",
-  "ultimo_dashboard_fecha": ""
+  "ultimas_alertas_utc": {
+    "VENTA": "2026-12-28T15:11:03+00:00"
+  },
+  "ultimo_reporte_utc": "2026-12-28T15:11:03+00:00",
+  "ultimo_dashboard_fecha": "2026-12-28"
 }
