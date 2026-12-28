@@ -1,0 +1,1070 @@
+"""Motor estadístico desestacionalizado, semáforo de decisión, gráficas en RAM y exportación ZIP."""
+
+from __future__ import annotations
+
+import datetime
+import io
+import math
+import zipfile
+from typing import Any
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from collector import (
+    DB_PATH,
+    UTC_TZ,
+    VET_TZ,
+    get_alertas_activas,
+    get_conn,
+    get_env_config,
+    get_ultimas_muestras_propias,
+    guardar_estado_bot,
+    init_db,
+    leer_estado_bot,
+    now_vet,
+)
+
+DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+DIAS_CORTO = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+CICLO_BINS = [0, 5, 13, 17, 26, 31]
+CICLO_LABELS = [
+    "01-05 Inicio Mes",
+    "06-13 Pre-Quincena 1",
+    "14-17 Quincena 1",
+    "18-26 Post-Quincena 1",
+    "27-31 Fin de Mes / Q2",
+]
+
+
+def _cargar_serie_intradia(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
+    """Carga SOLO muestras de resolución intradía ('propio' tier primario + 'seed_intradia')."""
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT ts_utc, ts_vet, tier_usd, bcv, p2p_buy_median, p2p_sell_median,
+                   spread_pct, brecha_buy_pct, brecha_sell_pct, origen
+            FROM cotizaciones
+            WHERE (
+                (origen = 'propio' AND ABS(tier_usd - ?) < 1e-6)
+                OR origen = 'seed_intradia'
+            )
+            AND p2p_buy_median IS NOT NULL
+            AND p2p_sell_median IS NOT NULL
+            ORDER BY ts_utc ASC
+            """,
+            conn,
+            params=(float(tier_usd),),
+        )
+    if df.empty:
+        return df
+
+    df["ts_vet_dt"] = pd.to_datetime(df["ts_vet"], utc=False, format="ISO8601")
+    # Normalizar a tz-aware America/Caracas por seguridad
+    if df["ts_vet_dt"].dt.tz is None:
+        df["ts_vet_dt"] = df["ts_vet_dt"].dt.tz_localize(VET_TZ)
+    else:
+        df["ts_vet_dt"] = df["ts_vet_dt"].dt.tz_convert(VET_TZ)
+
+    df["fecha_vet"] = df["ts_vet_dt"].dt.date
+    df["hora"] = df["ts_vet_dt"].dt.hour
+    df["dow"] = df["ts_vet_dt"].dt.dayofweek
+
+    # Desestacionalización intradía: desviación % respecto a la media del mismo (origen, fecha_vet)
+    grp = df.groupby(["origen", "fecha_vet"])
+    counts = grp["p2p_buy_median"].transform("count")
+    df = df[counts >= 12].copy()
+    if df.empty:
+        return df
+
+    grp = df.groupby(["origen", "fecha_vet"])
+    buy_mean = grp["p2p_buy_median"].transform("mean")
+    sell_mean = grp["p2p_sell_median"].transform("mean")
+    df["buy_delta_pct"] = (df["p2p_buy_median"] - buy_mean) / buy_mean * 100.0
+    df["sell_delta_pct"] = (df["p2p_sell_median"] - sell_mean) / sell_mean * 100.0
+    return df
+
+
+def _cargar_serie_diaria_dedup(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
+    """Colapsa cada fecha calendario a 1 único registro priorizando: propio > seed_intradia > csv_legacy > seed_diario."""
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT ts_vet, bcv,
+                   COALESCE(p2p_buy_median, p2p_sell_median) AS p2p_buy_median,
+                   p2p_sell_median,
+                   COALESCE(brecha_buy_pct, brecha_sell_pct) AS brecha_buy_pct,
+                   brecha_sell_pct,
+                   spread_pct, origen
+            FROM cotizaciones
+            WHERE (
+                (origen = 'propio' AND ABS(tier_usd - ?) < 1e-6)
+                OR origen = 'seed_intradia'
+                OR origen = 'csv_legacy'
+                OR origen = 'seed_diario'
+            )
+            AND bcv > 0
+            ORDER BY ts_utc ASC
+            """,
+            conn,
+            params=(float(tier_usd),),
+        )
+    if df.empty:
+        return df
+
+    df["fecha_str"] = df["ts_vet"].str.slice(0, 10)
+    df["brecha_buy_pct"] = df["brecha_buy_pct"].fillna(
+        (df["p2p_buy_median"] - df["bcv"]) / df["bcv"] * 100.0
+    )
+    df["brecha_sell_pct"] = df["brecha_sell_pct"].fillna(
+        (df["p2p_sell_median"] - df["bcv"]) / df["bcv"] * 100.0
+    )
+
+    daily = (
+        df.groupby(["fecha_str", "origen"], as_index=False)
+        .agg(
+            bcv=("bcv", "mean"),
+            p2p_buy=("p2p_buy_median", "mean"),
+            p2p_sell=("p2p_sell_median", "mean"),
+            brecha_buy=("brecha_buy_pct", "mean"),
+            brecha_sell=("brecha_sell_pct", "mean"),
+            spread_pct=("spread_pct", "mean"),
+            n_muestras=("bcv", "count"),
+        )
+    )
+    prioridad = {"propio": 0, "seed_intradia": 1, "csv_legacy": 2, "seed_diario": 3}
+    daily["prio"] = daily["origen"].map(prioridad).fillna(9)
+    daily = daily.sort_values(["fecha_str", "prio"]).drop_duplicates(subset=["fecha_str"], keep="first")
+    daily = daily.drop(columns=["prio"]).copy()
+
+    daily["fecha"] = pd.to_datetime(daily["fecha_str"])
+    daily = daily.sort_values("fecha").reset_index(drop=True)
+    daily["dow"] = daily["fecha"].dt.dayofweek
+    daily["dom"] = daily["fecha"].dt.day
+
+    # Tendencia centrada de 15 días (borde derecho rellenado con media móvil trailing 15d)
+    ma15_c = daily["brecha_buy"].rolling(15, center=True, min_periods=7).mean()
+    ma15_t = daily["brecha_buy"].rolling(15, min_periods=5).mean()
+    daily["ma15_brecha"] = ma15_c.fillna(ma15_t)
+    daily["brecha_rel_15d"] = daily["brecha_buy"] - daily["ma15_brecha"]
+    daily["cambio_diario_pct"] = daily["p2p_buy"].pct_change() * 100.0
+
+    # Ventanas móviles sin look-ahead (para semáforo en vivo)
+    daily["ma15_trailing"] = daily["brecha_buy"].rolling(15, min_periods=5).mean()
+    daily["std15_trailing"] = daily["brecha_buy"].rolling(15, min_periods=5).std(ddof=0)
+    daily["ma30_trailing"] = daily["brecha_buy"].rolling(30, min_periods=10).mean()
+    daily["std30_trailing"] = daily["brecha_buy"].rolling(30, min_periods=10).std(ddof=0)
+    return daily
+
+
+def _stats_grupo(df: pd.DataFrame, col_val: str, group_col: str, buy_sign_neg: bool = True) -> pd.DataFrame:
+    def _agg(g: pd.Series) -> pd.Series:
+        g = g.dropna()
+        n = len(g)
+        if n == 0:
+            return pd.Series(
+                {
+                    "n_dias": 0, "media": np.nan, "mediana": np.nan, "std": np.nan,
+                    "p10": np.nan, "p25": np.nan, "p75": np.nan, "p90": np.nan,
+                    "se": np.nan, "win_rate_compra_pct": np.nan, "win_rate_venta_pct": np.nan,
+                }
+            )
+        std = float(g.std(ddof=1)) if n > 1 else 0.0
+        se = std / math.sqrt(n) if n > 0 else 0.0
+        win_c = float((g < 0).mean() * 100.0) if buy_sign_neg else float((g > 0).mean() * 100.0)
+        win_v = float((g > 0).mean() * 100.0) if buy_sign_neg else float((g < 0).mean() * 100.0)
+        return pd.Series(
+            {
+                "n_dias": int(n),
+                "media": float(g.mean()),
+                "mediana": float(g.median()),
+                "std": std,
+                "p10": float(g.quantile(0.10)),
+                "p25": float(g.quantile(0.25)),
+                "p75": float(g.quantile(0.75)),
+                "p90": float(g.quantile(0.90)),
+                "se": se,
+                "win_rate_compra_pct": win_c,
+                "win_rate_venta_pct": win_v,
+            }
+        )
+
+    out = df.groupby(group_col, observed=False)[col_val].apply(_agg).unstack()
+    return out
+
+
+def calcular_perfil_horario(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
+    """Calcula perfil estadístico completo para las 24 horas (00–23 VET) sin sesgo inflacionario."""
+    df = _cargar_serie_intradia(tier_usd=tier_usd, db_path=db_path)
+    cols = [
+        "hora", "n_muestras", "n_dias",
+        "buy_delta_media", "buy_delta_mediana", "buy_delta_std",
+        "buy_p10", "buy_p25", "buy_p75", "buy_p90", "buy_se", "win_rate_compra_pct",
+        "sell_delta_media", "sell_delta_mediana", "sell_delta_std",
+        "sell_p25", "sell_p75", "win_rate_venta_pct", "spread_medio_pct",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+
+    # Primero promediar por (origen, fecha_vet, hora) para que win-rate y SE pesen 1 por día
+    dh = (
+        df.groupby(["origen", "fecha_vet", "hora"], as_index=False)
+        .agg(
+            buy_delta_pct=("buy_delta_pct", "mean"),
+            sell_delta_pct=("sell_delta_pct", "mean"),
+            spread_pct=("spread_pct", "mean"),
+            n_m=("buy_delta_pct", "count"),
+        )
+    )
+
+    rows = []
+    for h in range(24):
+        sub_m = df[df["hora"] == h]
+        sub_d = dh[dh["hora"] == h]
+        n_m = int(len(sub_m))
+        n_d = int(len(sub_d))
+        if n_d == 0:
+            rows.append({"hora": h, "n_muestras": 0, "n_dias": 0})
+            continue
+        bd = sub_d["buy_delta_pct"].dropna()
+        sd = sub_d["sell_delta_pct"].dropna()
+        b_std = float(bd.std(ddof=1)) if len(bd) > 1 else 0.0
+        s_std = float(sd.std(ddof=1)) if len(sd) > 1 else 0.0
+        rows.append(
+            {
+                "hora": h,
+                "n_muestras": n_m,
+                "n_dias": n_d,
+                "buy_delta_media": float(bd.mean()),
+                "buy_delta_mediana": float(bd.median()),
+                "buy_delta_std": b_std,
+                "buy_p10": float(bd.quantile(0.10)),
+                "buy_p25": float(bd.quantile(0.25)),
+                "buy_p75": float(bd.quantile(0.75)),
+                "buy_p90": float(bd.quantile(0.90)),
+                "buy_se": b_std / math.sqrt(len(bd)),
+                "win_rate_compra_pct": float((bd < 0).mean() * 100.0),
+                "sell_delta_media": float(sd.mean()),
+                "sell_delta_mediana": float(sd.median()),
+                "sell_delta_std": s_std,
+                "sell_p25": float(sd.quantile(0.25)),
+                "sell_p75": float(sd.quantile(0.75)),
+                "win_rate_venta_pct": float((sd > 0).mean() * 100.0),
+                "spread_medio_pct": float(sub_d["spread_pct"].mean()),
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)
+
+
+def calcular_perfil_dia_semana(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
+    """Calcula perfil estadístico desestacionalizado por día de la semana (0=Lunes..6=Domingo)."""
+    daily = _cargar_serie_diaria_dedup(tier_usd=tier_usd, db_path=db_path)
+    cols = [
+        "dow", "dia_nombre", "n_dias", "brecha_buy_media",
+        "brecha_rel_media", "brecha_rel_mediana", "brecha_rel_std",
+        "p25", "p75", "win_rate_compra_pct", "win_rate_venta_pct", "cambio_diario_pct",
+    ]
+    if daily.empty:
+        return pd.DataFrame(columns=cols)
+
+    stats = _stats_grupo(daily.dropna(subset=["brecha_rel_15d"]), "brecha_rel_15d", "dow")
+    extra = daily.groupby("dow").agg(
+        brecha_buy_media=("brecha_buy", "mean"),
+        cambio_diario_pct=("cambio_diario_pct", "mean"),
+    )
+    rows = []
+    for dow in range(7):
+        s = stats.loc[dow] if dow in stats.index else None
+        e = extra.loc[dow] if dow in extra.index else None
+        rows.append(
+            {
+                "dow": dow,
+                "dia_nombre": DIAS_SEMANA[dow],
+                "n_dias": int(s["n_dias"]) if s is not None else 0,
+                "brecha_buy_media": float(e["brecha_buy_media"]) if e is not None else np.nan,
+                "brecha_rel_media": float(s["media"]) if s is not None else np.nan,
+                "brecha_rel_mediana": float(s["mediana"]) if s is not None else np.nan,
+                "brecha_rel_std": float(s["std"]) if s is not None else np.nan,
+                "p25": float(s["p25"]) if s is not None else np.nan,
+                "p75": float(s["p75"]) if s is not None else np.nan,
+                "win_rate_compra_pct": float(s["win_rate_compra_pct"]) if s is not None else np.nan,
+                "win_rate_venta_pct": float(s["win_rate_venta_pct"]) if s is not None else np.nan,
+                "cambio_diario_pct": float(e["cambio_diario_pct"]) if e is not None else np.nan,
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)
+
+
+def calcular_perfil_mensual(
+    tier_usd: float = 500.0,
+    db_path: str = DB_PATH,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Devuelve (df_ciclos_quincenales, df_dias_mes_1_31) desestacionalizados."""
+    daily = _cargar_serie_diaria_dedup(tier_usd=tier_usd, db_path=db_path).dropna(subset=["brecha_rel_15d"]).copy()
+    if daily.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    daily["ciclo"] = pd.cut(daily["dom"], bins=CICLO_BINS, labels=CICLO_LABELS)
+    c_stats = _stats_grupo(daily, "brecha_rel_15d", "ciclo").reset_index().rename(
+        columns={
+            "ciclo": "tramo",
+            "media": "brecha_rel_media",
+            "mediana": "brecha_rel_mediana",
+        }
+    )
+
+    d_stats = _stats_grupo(daily, "brecha_rel_15d", "dom").reset_index().rename(
+        columns={
+            "dom": "dia_mes",
+            "media": "brecha_rel_media",
+            "mediana": "brecha_rel_mediana",
+        }
+    )
+    return c_stats, d_stats
+
+
+def calcular_matriz_dia_hora(tier_usd: float = 500.0, db_path: str = DB_PATH) -> dict[str, Any]:
+    """Combina efecto día de semana + desviación intradía (dow, hora) en matrices 7x24 y rankings Top 5."""
+    df_intra = _cargar_serie_intradia(tier_usd=tier_usd, db_path=db_path)
+    df_dow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    if df_intra.empty or df_dow.empty:
+        return {
+            "buy_matrix": pd.DataFrame(),
+            "sell_matrix": pd.DataFrame(),
+            "top_compra": pd.DataFrame(),
+            "top_venta": pd.DataFrame(),
+        }
+
+    # Normalizar efecto del día de semana a % del precio P2P
+    brecha_global = float(df_dow["brecha_buy_media"].mean())
+    denom = 100.0 + (brecha_global if not math.isnan(brecha_global) else 0.0)
+    dow_pct_map = {
+        int(r.dow): (float(r.brecha_rel_media) / denom * 100.0 if not math.isnan(r.brecha_rel_media) else 0.0)
+        for r in df_dow.itertuples(index=False)
+    }
+
+    dh = (
+        df_intra.groupby(["dow", "hora"])
+        .agg(
+            buy_delta=("buy_delta_pct", "mean"),
+            sell_delta=("sell_delta_pct", "mean"),
+            n_muestras=("buy_delta_pct", "count"),
+        )
+        .reset_index()
+    )
+    dh["dia_efecto_pct"] = dh["dow"].map(dow_pct_map).fillna(0.0)
+    dh["score_buy_pct"] = dh["dia_efecto_pct"] + dh["buy_delta"]   # más negativo = mejor compra
+    dh["score_sell_pct"] = dh["dia_efecto_pct"] + dh["sell_delta"] # más positivo = mejor venta
+    dh["dia_nombre"] = dh["dow"].map(lambda d: DIAS_SEMANA[int(d)])
+
+    buy_matrix = dh.pivot(index="dow", columns="hora", values="score_buy_pct").reindex(index=range(7), columns=range(24))
+    buy_matrix.index = DIAS_CORTO
+    sell_matrix = dh.pivot(index="dow", columns="hora", values="score_sell_pct").reindex(index=range(7), columns=range(24))
+    sell_matrix.index = DIAS_CORTO
+
+    top_compra = (
+        dh.sort_values("score_buy_pct", ascending=True)
+        .head(5)[["dia_nombre", "hora", "score_buy_pct", "dia_efecto_pct", "buy_delta", "n_muestras"]]
+        .reset_index(drop=True)
+    )
+    top_venta = (
+        dh.sort_values("score_sell_pct", ascending=False)
+        .head(5)[["dia_nombre", "hora", "score_sell_pct", "dia_efecto_pct", "sell_delta", "n_muestras"]]
+        .reset_index(drop=True)
+    )
+    return {
+        "buy_matrix": buy_matrix,
+        "sell_matrix": sell_matrix,
+        "top_compra": top_compra,
+        "top_venta": top_venta,
+        "tabla_larga": dh,
+    }
+
+
+def calcular_comparativa_tiers(
+    tier_a: float = 500.0,
+    tier_b: float = 50.0,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Compara el desempeño real en BDV de 500$ vs 50$ sobre capturas 'propio' emparejadas por ts_utc."""
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT ts_utc, ts_vet, tier_usd, bcv, p2p_buy_median, p2p_sell_median,
+                   p2p_buy_vwap, p2p_sell_vwap, p2p_buy_std5, p2p_sell_std5,
+                   p2p_buy_liq10_usdt, p2p_sell_liq10_usdt, spread_pct, brecha_buy_pct, brecha_sell_pct
+            FROM cotizaciones
+            WHERE origen = 'propio' AND (ABS(tier_usd - ?) < 1e-6 OR ABS(tier_usd - ?) < 1e-6)
+            ORDER BY ts_utc ASC
+            """,
+            conn,
+            params=(float(tier_a), float(tier_b)),
+        )
+    if df.empty:
+        return {"n_pares": 0, "df_pares": pd.DataFrame()}
+
+    a = df[np.isclose(df["tier_usd"], tier_a)].set_index("ts_utc")
+    b = df[np.isclose(df["tier_usd"], tier_b)].set_index("ts_utc")
+    joined = a.join(b, lsuffix="_a", rsuffix="_b", how="inner")
+    if joined.empty:
+        return {"n_pares": 0, "df_pares": pd.DataFrame()}
+
+    # Positivo = tier_a (500$) es MÁS barato para comprar / MÁS alto para vender / MENOR spread
+    joined["ahorro_compra_ves"] = joined["p2p_buy_median_b"] - joined["p2p_buy_median_a"]
+    joined["ahorro_compra_pct"] = joined["ahorro_compra_ves"] / joined["p2p_buy_median_b"] * 100.0
+    joined["ventaja_venta_ves"] = joined["p2p_sell_median_a"] - joined["p2p_sell_median_b"]
+    joined["ventaja_venta_pct"] = joined["ventaja_venta_ves"] / joined["p2p_sell_median_b"] * 100.0
+    joined["mejora_spread_pp"] = joined["spread_pct_b"] - joined["spread_pct_a"]
+
+    return {
+        "n_pares": int(len(joined)),
+        "tier_a": float(tier_a),
+        "tier_b": float(tier_b),
+        "ahorro_compra_ves_media": float(joined["ahorro_compra_ves"].mean()),
+        "ahorro_compra_pct_media": float(joined["ahorro_compra_pct"].mean()),
+        "ventaja_venta_ves_media": float(joined["ventaja_venta_ves"].mean()),
+        "ventaja_venta_pct_media": float(joined["ventaja_venta_pct"].mean()),
+        "spread_a_medio": float(joined["spread_pct_a"].mean()),
+        "spread_b_medio": float(joined["spread_pct_b"].mean()),
+        "mejora_spread_pp_media": float(joined["mejora_spread_pp"].mean()),
+        "liq_buy_a_media": float(joined["p2p_buy_liq10_usdt_a"].mean()),
+        "liq_buy_b_media": float(joined["p2p_buy_liq10_usdt_b"].mean()),
+        "liq_sell_a_media": float(joined["p2p_sell_liq10_usdt_a"].mean()),
+        "liq_sell_b_media": float(joined["p2p_sell_liq10_usdt_b"].mean()),
+        "std5_buy_a_media": float(joined["p2p_buy_std5_a"].mean()),
+        "std5_buy_b_media": float(joined["p2p_buy_std5_b"].mean()),
+        "df_pares": joined.reset_index(),
+    }
+
+
+def _equivalencias_bcv(muestra: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not muestra:
+        return None
+    tier = float(muestra["tier_usd"])
+    bcv = float(muestra["bcv"])
+    buy_m = muestra.get("p2p_buy_median")
+    sell_m = muestra.get("p2p_sell_median")
+    ves_obj = bcv * tier
+    usdt_para_cubrir = (ves_obj / sell_m) if (sell_m and sell_m > 0) else None
+    ahorro_usdt_cubrir = (tier - usdt_para_cubrir) if usdt_para_cubrir is not None else None
+    ahorro_pct_cubrir = (ahorro_usdt_cubrir / tier * 100.0) if ahorro_usdt_cubrir is not None else None
+    usdt_por_ves = (ves_obj / buy_m) if (buy_m and buy_m > 0) else None
+    return {
+        "tier_usd": tier,
+        "ves_a_bcv": ves_obj,
+        "usdt_vender_para_cubrir": usdt_para_cubrir,
+        "ahorro_usdt_cubrir": ahorro_usdt_cubrir,
+        "ahorro_pct_cubrir": ahorro_pct_cubrir,
+        "usdt_comprar_con_ves": usdt_por_ves,
+    }
+
+
+def _proxima_ventana_sugerida(
+    hora_actual: int,
+    perfil_h: pd.DataFrame,
+    objetivo: str,
+) -> str:
+    if perfil_h.empty:
+        return "08:00–09:30 VET (compra) / 16:00–17:30 VET (venta)"
+    if objetivo == "compra":
+        top = perfil_h.dropna(subset=["buy_delta_media"]).sort_values("buy_delta_media", ascending=True).head(3)
+    else:
+        top = perfil_h.dropna(subset=["sell_delta_media"]).sort_values("sell_delta_media", ascending=False).head(3)
+    horas = sorted(int(h) for h in top["hora"].tolist())
+    # Buscar siguiente hora óptima >= hora_actual o la primera del día siguiente
+    siguientes = [h for h in horas if h > hora_actual]
+    prox = siguientes[0] if siguientes else horas[0]
+    dia_txt = "hoy" if siguientes else "mañana"
+    horas_fmt = ", ".join(f"{h:02d}:00" for h in horas)
+    return f"{dia_txt} ~{prox:02d}:00 VET (top histórico: {horas_fmt} VET)"
+
+
+def evaluar_senal_actual(
+    muestras_actuales: list[dict[str, Any]] | None = None,
+    tier_primary: float | None = None,
+    tier_secondary: float | None = None,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Evalúa la cotización actual contra ventanas 15d/30d, hora VET y día de semana/mes."""
+    cfg = get_env_config()
+    tier_primary = float(tier_primary if tier_primary is not None else cfg["primary_usd"])
+    tier_secondary = float(tier_secondary if tier_secondary is not None else cfg["secondary_usd"])
+
+    mapa: dict[float, dict[str, Any]] = {}
+    if muestras_actuales:
+        for m in muestras_actuales:
+            mapa[float(m["tier_usd"])] = m
+    else:
+        mapa = get_ultimas_muestras_propias(db_path=db_path)
+
+    prim = mapa.get(tier_primary) or (next(iter(mapa.values()), None))
+    sec = mapa.get(tier_secondary) if abs(tier_secondary - tier_primary) > 1e-6 else None
+
+    if not prim:
+        return {"ok": False, "error": "Sin muestras propias aún."}
+
+    bcv = float(prim["bcv"])
+    buy_now = prim.get("p2p_buy_median")
+    sell_now = prim.get("p2p_sell_median")
+    brecha_buy_now = prim.get("brecha_buy_pct")
+    brecha_sell_now = prim.get("brecha_sell_pct")
+
+    ahora = now_vet()
+    hora_act = ahora.hour
+    dow_act = ahora.weekday()
+    dom_act = ahora.day
+
+    daily = _cargar_serie_diaria_dedup(tier_usd=tier_primary, db_path=db_path)
+    perfil_h = calcular_perfil_horario(tier_usd=tier_primary, db_path=db_path)
+    perfil_d = calcular_perfil_dia_semana(tier_usd=tier_primary, db_path=db_path)
+    _, perfil_m = calcular_perfil_mensual(tier_usd=tier_primary, db_path=db_path)
+
+    stats_w: dict[str, Any] = {}
+    for w in (15, 30):
+        tail = daily.tail(w)["brecha_buy"].dropna() if not daily.empty else pd.Series(dtype=float)
+        if len(tail) >= 3 and brecha_buy_now is not None:
+            mean_w = float(tail.mean())
+            std_w = float(tail.std(ddof=0))
+            med_w = float(tail.median())
+            pct_buy = float((tail <= brecha_buy_now).mean() * 100.0)
+            z_buy = (brecha_buy_now - mean_w) / std_w if std_w > 1e-6 else 0.0
+            pct_sell = (
+                float((tail <= brecha_sell_now).mean() * 100.0)
+                if brecha_sell_now is not None
+                else pct_buy
+            )
+            z_sell = (
+                (brecha_sell_now - mean_w) / std_w
+                if (brecha_sell_now is not None and std_w > 1e-6)
+                else z_buy
+            )
+            stats_w[f"{w}d"] = {
+                "n": int(len(tail)),
+                "media": mean_w,
+                "mediana": med_w,
+                "std": std_w,
+                "p15": float(tail.quantile(0.15)),
+                "p85": float(tail.quantile(0.85)),
+                "min": float(tail.min()),
+                "max": float(tail.max()),
+                "pct_buy": pct_buy,
+                "z_buy": z_buy,
+                "pct_sell": pct_sell,
+                "z_sell": z_sell,
+            }
+        else:
+            stats_w[f"{w}d"] = None
+
+    s15 = stats_w.get("15d") or {}
+    pct_b15 = s15.get("pct_buy", 50.0)
+    pct_s15 = s15.get("pct_sell", 50.0)
+    z_b15 = s15.get("z_buy", 0.0)
+    z_s15 = s15.get("z_sell", 0.0)
+
+    # Ventajas temporales actuales
+    h_row = perfil_h[perfil_h["hora"] == hora_act]
+    h_buy_delta = float(h_row["buy_delta_media"].iloc[0]) if (not h_row.empty and pd.notna(h_row["buy_delta_media"].iloc[0])) else 0.0
+    h_sell_delta = float(h_row["sell_delta_media"].iloc[0]) if (not h_row.empty and pd.notna(h_row["sell_delta_media"].iloc[0])) else 0.0
+
+    d_row = perfil_d[perfil_d["dow"] == dow_act]
+    d_rel = float(d_row["brecha_rel_media"].iloc[0]) if (not d_row.empty and pd.notna(d_row["brecha_rel_media"].iloc[0])) else 0.0
+
+    m_row = perfil_m[perfil_m["dia_mes"] == dom_act] if not perfil_m.empty else pd.DataFrame()
+    m_rel = float(m_row["brecha_rel_media"].iloc[0]) if (not m_row.empty and pd.notna(m_row["brecha_rel_media"].iloc[0])) else 0.0
+
+    # Scores 0-100: 60% percentil 15d, 20% ventaja hora, 10% día semana, 10% fecha mes
+    def _clamp(v: float) -> float:
+        return max(0.0, min(100.0, v))
+
+    score_compra = _clamp(
+        0.60 * (100.0 - pct_b15)
+        + 0.20 * _clamp(50.0 - h_buy_delta * 100.0)
+        + 0.10 * _clamp(50.0 - d_rel * 40.0)
+        + 0.10 * _clamp(50.0 - m_rel * 25.0)
+    )
+    score_venta = _clamp(
+        0.60 * pct_s15
+        + 0.20 * _clamp(50.0 + h_sell_delta * 100.0)
+        + 0.10 * _clamp(50.0 + d_rel * 40.0)
+        + 0.10 * _clamp(50.0 + m_rel * 25.0)
+    )
+
+    if pct_b15 <= cfg["alert_buy_percentile"] or z_b15 <= -1.15 or (score_compra >= 68 and score_compra > score_venta + 10):
+        clasificacion = "🟢 ÓPTIMO COMPRAR USDT"
+        accion = "compra"
+    elif pct_s15 >= cfg["alert_sell_percentile"] or z_s15 >= 1.15 or (score_venta >= 68 and score_venta > score_compra + 10):
+        clasificacion = "🟠 ÓPTIMO VENDER USDT"
+        accion = "venta"
+    else:
+        clasificacion = "⚪ NEUTRAL / ESPERAR"
+        accion = "neutral"
+
+    eq_prim = _equivalencias_bcv(prim)
+    eq_sec = _equivalencias_bcv(sec) if sec else None
+
+    ahorro_bloque_compra_ves = None
+    ahorro_bloque_venta_ves = None
+    if prim and sec and prim.get("p2p_buy_median") and sec.get("p2p_buy_median"):
+        ahorro_bloque_compra_ves = sec["p2p_buy_median"] - prim["p2p_buy_median"]
+    if prim and sec and prim.get("p2p_sell_median") and sec.get("p2p_sell_median"):
+        ahorro_bloque_venta_ves = prim["p2p_sell_median"] - sec["p2p_sell_median"]
+
+    return {
+        "ok": True,
+        "ts_vet": prim["ts_vet"],
+        "hora_vet": hora_act,
+        "dia_nombre": DIAS_SEMANA[dow_act],
+        "dia_mes": dom_act,
+        "bcv": bcv,
+        "bcv_fuente": prim["bcv_fuente"],
+        "pay_type": prim["pay_type"],
+        "primary": prim,
+        "secondary": sec,
+        "eq_primary": eq_prim,
+        "eq_secondary": eq_sec,
+        "ahorro_bloque_compra_ves": ahorro_bloque_compra_ves,
+        "ahorro_bloque_venta_ves": ahorro_bloque_venta_ves,
+        "stats_ventanas": stats_w,
+        "ventaja_hora_buy_pct": h_buy_delta,
+        "ventaja_hora_sell_pct": h_sell_delta,
+        "ventaja_dia_rel": d_rel,
+        "ventaja_dom_rel": m_rel,
+        "score_compra": score_compra,
+        "score_venta": score_venta,
+        "clasificacion": clasificacion,
+        "accion": accion,
+        "prox_compra": _proxima_ventana_sugerida(hora_act, perfil_h, "compra"),
+        "prox_venta": _proxima_ventana_sugerida(hora_act, perfil_h, "venta"),
+    }
+
+
+def verificar_y_registrar_alerta(
+    senal: dict[str, Any],
+    cooldown_hours: float | None = None,
+    buy_pct_thresh: float | None = None,
+    sell_pct_thresh: float | None = None,
+    registrar: bool = True,
+    db_path: str = DB_PATH,
+) -> str | None:
+    """Evalúa si corresponde disparar alerta anti-spam de Compra o Venta y la registra en SQLite."""
+    if not senal or not senal.get("ok"):
+        return None
+    if not get_alertas_activas(db_path=db_path):
+        return None
+
+    cfg = get_env_config()
+    cooldown_hours = float(cooldown_hours if cooldown_hours is not None else cfg["alert_cooldown_hours"])
+    buy_pct_thresh = float(buy_pct_thresh if buy_pct_thresh is not None else cfg["alert_buy_percentile"])
+    sell_pct_thresh = float(sell_pct_thresh if sell_pct_thresh is not None else cfg["alert_sell_percentile"])
+
+    s15 = senal.get("stats_ventanas", {}).get("15d")
+    if not s15:
+        return None
+
+    prim = senal["primary"]
+    tipo: str | None = None
+    precio: float | None = None
+    brecha: float | None = None
+    zscore: float = 0.0
+    percentil: float = 50.0
+
+    if s15["pct_buy"] <= buy_pct_thresh or s15["z_buy"] <= -1.15:
+        tipo = "COMPRA"
+        precio = prim.get("p2p_buy_median")
+        brecha = prim.get("brecha_buy_pct")
+        zscore = float(s15["z_buy"])
+        percentil = float(s15["pct_buy"])
+    elif s15["pct_sell"] >= sell_pct_thresh or s15["z_sell"] >= 1.15:
+        tipo = "VENTA"
+        precio = prim.get("p2p_sell_median")
+        brecha = prim.get("brecha_sell_pct")
+        zscore = float(s15["z_sell"])
+        percentil = float(s15["pct_sell"])
+
+    if not tipo or precio is None or brecha is None:
+        return None
+
+    init_db(db_path)
+    cutoff_utc = (datetime.datetime.now(UTC_TZ) - datetime.timedelta(hours=cooldown_hours)).strftime(
+        "%Y-%m-%dT%H:%M:%S+00:00"
+    )
+    estado = leer_estado_bot()
+    ult_json = (estado.get("ultimas_alertas_utc") or {}).get(tipo, "")
+    if ult_json and ult_json >= cutoff_utc:
+        return None
+    with get_conn(db_path) as conn:
+        reciente = conn.execute(
+            "SELECT id FROM alertas_log WHERE tipo = ? AND ts_utc >= ? LIMIT 1",
+            (tipo, cutoff_utc),
+        ).fetchone()
+        if reciente:
+            return None
+
+    icono = "🟢" if tipo == "COMPRA" else "🟠"
+    verbo = "COMPRAR USDT (barato)" if tipo == "COMPRA" else "VENDER USDT (alto)"
+    eq = senal.get("eq_primary") or {}
+    linea_eq = ""
+    if tipo == "VENTA" and eq.get("usdt_vender_para_cubrir"):
+        linea_eq = (
+            f"\n💰 Para cubrir <b>{eq['tier_usd']:.0f}$ BCV</b> ({eq['ves_a_bcv']:,.0f} VES): "
+            f"<b>{eq['usdt_vender_para_cubrir']:.2f} USDT</b> "
+            f"(ahorro: <b>{eq['ahorro_usdt_cubrir']:.2f} USDT</b>)"
+        )
+    elif tipo == "COMPRA" and eq.get("usdt_comprar_con_ves"):
+        linea_eq = (
+            f"\n💰 Con <b>{eq['tier_usd']:.0f}$ BCV</b> ({eq['ves_a_bcv']:,.0f} VES) compras: "
+            f"<b>{eq['usdt_comprar_con_ves']:.2f} USDT</b>"
+        )
+
+    mensaje = (
+        f"{icono} <b>ALERTA ESTADÍSTICA: {verbo}</b>\n"
+        f"🏦 {prim['pay_type']} | Ticket: <b>{prim['tier_usd']:.0f}$ BCV</b>\n"
+        f"📅 {senal['ts_vet'][:16].replace('T', ' ')} VET ({senal['dia_nombre']})\n\n"
+        f"• BCV ({senal['bcv_fuente']}): <b>{senal['bcv']:,.2f} VES</b>\n"
+        f"• P2P {tipo.title()} Mediana: <b>{precio:,.2f} VES</b>\n"
+        f"• Brecha actual: <b>{brecha:.2f}%</b> (Media 15d: {s15['media']:.2f}%)\n"
+        f"• Percentil 15d: <b>P{percentil:.0f}</b> | Z-score: <b>{zscore:+.2f}</b>"
+        f"{linea_eq}"
+    )
+
+    if registrar:
+        now_u = datetime.datetime.now(UTC_TZ)
+        ts_u_str = now_u.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        with get_conn(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO alertas_log (ts_utc, ts_vet, tipo, tier_usd, precio, bcv, brecha_pct, zscore, percentil, mensaje)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_u_str,
+                    now_u.astimezone(VET_TZ).strftime("%Y-%m-%dT%H:%M:%S-04:00"),
+                    tipo,
+                    float(prim["tier_usd"]),
+                    float(precio),
+                    float(senal["bcv"]),
+                    float(brecha),
+                    float(zscore),
+                    float(percentil),
+                    mensaje,
+                ),
+            )
+            conn.commit()
+        ult_map = dict(estado.get("ultimas_alertas_utc") or {})
+        ult_map[tipo] = ts_u_str
+        guardar_estado_bot({"ultimas_alertas_utc": ult_map})
+
+    return mensaje
+
+
+def generar_dashboard_temporal(tier_usd: float = 500.0, db_path: str = DB_PATH) -> io.BytesIO:
+    """Genera figura 2x2 en memoria: Hora, Heatmap 7x24, Día de Semana y Día del Mes (1-31)."""
+    ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
+    pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    _, pdom = calcular_perfil_mensual(tier_usd=tier_usd, db_path=db_path)
+    mat = calcular_matriz_dia_hora(tier_usd=tier_usd, db_path=db_path)
+
+    plt.rcParams.update({"font.size": 9})
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10), dpi=150)
+    fig.suptitle(
+        "Mapa Estadístico de Oportunidad USDT/VES (Venezuela UTC-4 | Desestacionalizado)",
+        fontsize=14,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # 1. Arriba-Izquierda: Perfil Horario 00-23h VET
+    ax1 = axes[0, 0]
+    if not ph.empty and ph["buy_delta_media"].notna().any():
+        x = ph["hora"]
+        ax1.plot(x, ph["buy_delta_media"], marker="o", ms=4, color="#1b8a5a", lw=2, label="Compra USDT (bajo = mejor)")
+        ax1.fill_between(x, ph["buy_p25"], ph["buy_p75"], color="#1b8a5a", alpha=0.14, label="Rango IQR P25-P75 (compra)")
+        ax1.plot(x, ph["sell_delta_media"], marker="s", ms=3.5, color="#e06d1b", lw=2, label="Venta USDT (alto = mejor)")
+        ax1.axhline(0, color="#555", ls="--", lw=1)
+        ahora_h = now_vet().hour
+        ax1.axvline(ahora_h, color="#2563eb", ls=":", lw=1.5, label=f"Ahora ({ahora_h:02d}:00 VET)")
+        ax1.set_xticks(range(0, 24, 2))
+        ax1.set_ylabel("Desviación vs media del día (%)")
+        ax1.set_xlabel("Hora del día (VET)")
+        ax1.set_title(f"1. Perfil Intradía 00–23h (n={int(ph['n_dias'].max())} días)", fontweight="bold")
+        ax1.grid(True, ls="--", alpha=0.35)
+        ax1.legend(loc="best", fontsize=7.5)
+    else:
+        ax1.text(0.5, 0.5, "Sin datos intradía suficientes", ha="center", va="center")
+
+    # 2. Arriba-Derecha: Heatmap Día x Hora (7x24)
+    ax2 = axes[0, 1]
+    bm = mat.get("buy_matrix", pd.DataFrame())
+    if not bm.empty:
+        arr = bm.to_numpy(dtype=float)
+        vmax = np.nanpercentile(np.abs(arr), 98) if np.isfinite(arr).any() else 1.0
+        vmax = max(vmax, 0.1)
+        im = ax2.imshow(arr, aspect="auto", cmap="RdYlGn_r", vmin=-vmax, vmax=vmax)
+        ax2.set_yticks(range(7))
+        ax2.set_yticklabels(DIAS_CORTO)
+        ax2.set_xticks(range(0, 24, 2))
+        ax2.set_xlabel("Hora del día (VET)")
+        ax2.set_title("2. Heatmap Día × Hora (Verde=Mejor Compra | Rojo=Mejor Venta)", fontweight="bold")
+        ahora = now_vet()
+        ax2.scatter([ahora.hour], [ahora.weekday()], marker="*", s=160, color="#1d4ed8", edgecolor="white", lw=0.8, zorder=5)
+        cbar = fig.colorbar(im, ax=ax2, fraction=0.046, pad=0.04)
+        cbar.set_label("Costo rel. (%)")
+    else:
+        ax2.text(0.5, 0.5, "Sin datos para matriz 7x24", ha="center", va="center")
+
+    # 3. Abajo-Izquierda: Día de la Semana (Lun-Dom)
+    ax3 = axes[1, 0]
+    if not pdow.empty and pdow["brecha_rel_media"].notna().any():
+        vals = pdow["brecha_rel_media"].fillna(0).to_numpy()
+        colors = ["#1b8a5a" if v < 0 else "#e06d1b" for v in vals]
+        bars = ax3.bar(DIAS_CORTO, vals, color=colors, edgecolor="#333", alpha=0.85)
+        ax3.axhline(0, color="#555", ls="--", lw=1)
+        for bar, r in zip(bars, pdow.itertuples(index=False)):
+            wr = r.win_rate_compra_pct if (pd.notna(r.brecha_rel_media) and r.brecha_rel_media < 0) else r.win_rate_venta_pct
+            if pd.notna(wr):
+                offset = -0.06 if bar.get_height() < 0 else 0.04
+                va = "top" if bar.get_height() < 0 else "bottom"
+                ax3.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + offset, f"{wr:.0f}%", ha="center", va=va, fontsize=7.5, fontweight="bold")
+        ax3.set_ylabel("Brecha rel. vs MA15 (pp)")
+        ax3.set_title("3. Día de la Semana (etiqueta = Win-Rate %)", fontweight="bold")
+        ax3.grid(True, axis="y", ls="--", alpha=0.35)
+    else:
+        ax3.text(0.5, 0.5, "Sin datos diarios suficientes", ha="center", va="center")
+
+    # 4. Abajo-Derecha: Fecha exacta del Mes (1-31)
+    ax4 = axes[1, 1]
+    if not pdom.empty and pdom["brecha_rel_media"].notna().any():
+        dm = pdom["dia_mes"].to_numpy()
+        vals = pdom["brecha_rel_media"].fillna(0).to_numpy()
+        colors = ["#1b8a5a" if v < 0 else "#e06d1b" for v in vals]
+        ax4.bar(dm, vals, color=colors, alpha=0.85, width=0.8)
+        ax4.axhline(0, color="#555", ls="--", lw=1)
+        ax4.axvline(15, color="#2563eb", ls=":", lw=1.2, label="Quincena (15)")
+        ax4.axvline(30, color="#7c3aed", ls=":", lw=1.2, label="Fin de mes (30)")
+        ax4.set_xticks(range(1, 32, 2))
+        ax4.set_xlabel("Día del mes (1–31)")
+        ax4.set_ylabel("Brecha rel. vs MA15 (pp)")
+        ax4.set_title("4. Estacionalidad por Fecha del Mes (1–31)", fontweight="bold")
+        ax4.grid(True, axis="y", ls="--", alpha=0.35)
+        ax4.legend(loc="best", fontsize=7.5)
+    else:
+        ax4.text(0.5, 0.5, "Sin datos mensuales suficientes", ha="center", va="center")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.955])
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def generar_dashboard_tendencia(
+    dias: int = 45,
+    tier_usd: float = 500.0,
+    tier_secondary: float = 50.0,
+    db_path: str = DB_PATH,
+) -> io.BytesIO:
+    """Genera figura 2x1 en memoria: tasas (BCV vs P2P) y Brecha % con bandas P15/P85."""
+    daily = _cargar_serie_diaria_dedup(tier_usd=tier_usd, db_path=db_path)
+    sub = daily.tail(max(7, int(dias))).copy() if not daily.empty else pd.DataFrame()
+
+    # Puntos propios de 50$ para superponer si existen
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        df50 = pd.read_sql_query(
+            "SELECT ts_vet, p2p_buy_median, p2p_sell_median FROM cotizaciones "
+            "WHERE origen = 'propio' AND ABS(tier_usd - ?) < 1e-6 ORDER BY ts_utc ASC",
+            conn,
+            params=(float(tier_secondary),),
+        )
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), dpi=150, sharex=True)
+    fig.suptitle(
+        f"Tendencia USDT/VES y Bandas de Brecha (últimos {len(sub)} días)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    if not sub.empty:
+        ax1.plot(sub["fecha"], sub["bcv"], color="#2563eb", lw=2, label="BCV Oficial")
+        ax1.plot(sub["fecha"], sub["p2p_buy"], color="#1b8a5a", lw=2, label=f"P2P Compra ({tier_usd:.0f}$/ref)")
+        if (sub["p2p_sell"] - sub["p2p_buy"]).abs().max() > 0.01:
+            ax1.plot(sub["fecha"], sub["p2p_sell"], color="#e06d1b", lw=1.6, ls="--", label="P2P Venta")
+        if not df50.empty:
+            f50 = pd.to_datetime(df50["ts_vet"].str.slice(0, 10))
+            mask = f50 >= sub["fecha"].min()
+            if mask.any():
+                ax1.scatter(f50[mask], df50.loc[mask, "p2p_buy_median"], color="#9333ea", s=24, zorder=5, label=f"BDV Compra {tier_secondary:.0f}$")
+        ax1.set_ylabel("VES por USD / USDT")
+        ax1.set_title("Evolución de Tasas de Cambio", fontweight="bold")
+        ax1.grid(True, ls="--", alpha=0.35)
+        ax1.legend(loc="best", fontsize=8.5)
+
+        b_vals = sub["brecha_buy"].dropna()
+        p15 = float(b_vals.tail(15).quantile(0.15)) if len(b_vals) >= 3 else np.nan
+        p85 = float(b_vals.tail(15).quantile(0.85)) if len(b_vals) >= 3 else np.nan
+        ax2.plot(sub["fecha"], sub["brecha_buy"], color="#dc2626", lw=2, marker="o", ms=3, label="Brecha P2P vs BCV (%)")
+        ax2.plot(sub["fecha"], sub["ma15_trailing"], color="#111827", lw=1.6, ls="--", label="Media Móvil 15d")
+        if not math.isnan(p15):
+            ax2.axhline(p15, color="#1b8a5a", ls=":", lw=1.6, label=f"Banda Compra P15 ({p15:.2f}%)")
+        if not math.isnan(p85):
+            ax2.axhline(p85, color="#e06d1b", ls=":", lw=1.6, label=f"Banda Venta P85 ({p85:.2f}%)")
+        ax2.scatter([sub["fecha"].iloc[-1]], [sub["brecha_buy"].iloc[-1]], color="#1d4ed8", s=70, zorder=5)
+        ax2.set_ylabel("Brecha (%)")
+        ax2.set_title("Evolución de Brecha Cambiaria y Bandas de Oportunidad (15d)", fontweight="bold")
+        ax2.grid(True, ls="--", alpha=0.35)
+        ax2.legend(loc="best", fontsize=8.5)
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m"))
+        fig.autofmt_xdate()
+    else:
+        ax1.text(0.5, 0.5, "Sin datos suficientes", ha="center", va="center")
+        ax2.text(0.5, 0.5, "Sin datos suficientes", ha="center", va="center")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.955])
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def generar_resumen_markdown(
+    tier_usd: float = 500.0,
+    tier_secondary: float = 50.0,
+    db_path: str = DB_PATH,
+) -> str:
+    """Construye un informe Markdown detallado con metodología, conteos n y conclusiones."""
+    ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
+    pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    ciclos, pdom = calcular_perfil_mensual(tier_usd=tier_usd, db_path=db_path)
+    mat = calcular_matriz_dia_hora(tier_usd=tier_usd, db_path=db_path)
+    comp = calcular_comparativa_tiers(tier_a=tier_usd, tier_b=tier_secondary, db_path=db_path)
+
+    with get_conn(db_path) as conn:
+        counts = dict(conn.execute("SELECT origen, COUNT(*) FROM cotizaciones GROUP BY origen").fetchall())
+
+    lineas = [
+        "# Informe Estadístico USDT/VES (Venezuela, UTC-4)",
+        "",
+        f"Generado: `{now_vet().strftime('%Y-%m-%d %H:%M:%S')} VET`",
+        f"Ticket primario: **{tier_usd:.0f} USD** | Secundario: **{tier_secondary:.0f} USD** | Método: **BancoDeVenezuela**",
+        "",
+        "## Cobertura de datos",
+        "",
+    ]
+    for k, v in sorted(counts.items()):
+        lineas.append(f"- `{k}`: **{v:,}** registros")
+
+    lineas += [
+        "",
+        "## Metodología",
+        "- **Perfil horario (00–23 VET):** solo fuentes intradía (`propio` + `seed_intradia`). Nunca incluye `seed_diario`. Se desestacionaliza por desviación `%` frente al promedio del mismo día.",
+        "- **Día de semana y fecha del mes:** 1 promedio diario por fecha calendario (prioridad `propio` > `seed_intradia` > `seed_diario`), desestacionalizado contra media móvil centrada de 15 días (`brecha - MA15`).",
+        "",
+    ]
+
+    if not ph.empty and ph["buy_delta_media"].notna().any():
+        b_top = ph.sort_values("buy_delta_media", ascending=True).head(3)
+        s_top = ph.sort_values("sell_delta_media", ascending=False).head(3)
+        lineas += ["## Top 3 Horas (VET)", "### Mejor Compra USDT"]
+        for r in b_top.itertuples(index=False):
+            lineas.append(f"- **{int(r.hora):02d}:00 VET**: `{r.buy_delta_media:+.3f}%` (Win-Rate `{r.win_rate_compra_pct:.1f}%`, n={int(r.n_dias)} días)")
+        lineas += ["### Mejor Venta USDT"]
+        for r in s_top.itertuples(index=False):
+            lineas.append(f"- **{int(r.hora):02d}:00 VET**: `{r.sell_delta_media:+.3f}%` (Win-Rate `{r.win_rate_venta_pct:.1f}%`, n={int(r.n_dias)} días)")
+        lineas.append("")
+
+    if not pdow.empty and pdow["brecha_rel_media"].notna().any():
+        lineas += ["## Día de la Semana"]
+        for r in pdow.itertuples(index=False):
+            lineas.append(
+                f"- **{r.dia_nombre}** (n={int(r.n_dias)}): brecha rel `{r.brecha_rel_media:+.3f} pp` | "
+                f"WR Compra `{r.win_rate_compra_pct:.1f}%` | WR Venta `{r.win_rate_venta_pct:.1f}%`"
+            )
+        lineas.append("")
+
+    if not ciclos.empty:
+        lineas += ["## Ciclos Quincenales"]
+        for r in ciclos.itertuples(index=False):
+            lineas.append(
+                f"- **{r.tramo}** (n={int(r.n_dias)}): brecha rel `{r.brecha_rel_media:+.3f} pp` | "
+                f"WR Compra `{r.win_rate_compra_pct:.1f}%` | WR Venta `{r.win_rate_venta_pct:.1f}%`"
+            )
+        lineas.append("")
+
+    if not pdom.empty:
+        b_dom = pdom.sort_values("brecha_rel_media", ascending=True).head(5)
+        s_dom = pdom.sort_values("brecha_rel_media", ascending=False).head(5)
+        lineas += ["## Top 5 Fechas del Mes (1–31)"]
+        lineas.append("- **Mejor Compra:** " + ", ".join(f"Día {int(r.dia_mes)} ({r.brecha_rel_media:+.2f} pp)" for r in b_dom.itertuples(index=False)))
+        lineas.append("- **Mejor Venta:** " + ", ".join(f"Día {int(r.dia_mes)} ({r.brecha_rel_media:+.2f} pp)" for r in s_dom.itertuples(index=False)))
+        lineas.append("")
+
+    tc = mat.get("top_compra", pd.DataFrame())
+    tv = mat.get("top_venta", pd.DataFrame())
+    if not tc.empty:
+        lineas += ["## Top 5 Combinaciones Día × Hora"]
+        lineas.append("### Compra")
+        for r in tc.itertuples(index=False):
+            lineas.append(f"- {r.dia_nombre} {int(r.hora):02d}:00 VET (`{r.score_buy_pct:+.3f}%`)")
+        lineas.append("### Venta")
+        for r in tv.itertuples(index=False):
+            lineas.append(f"- {r.dia_nombre} {int(r.hora):02d}:00 VET (`{r.score_sell_pct:+.3f}%`)")
+        lineas.append("")
+
+    if comp.get("n_pares", 0) > 0:
+        lineas += [
+            f"## Comparativa Real BDV: {tier_usd:.0f}$ vs {tier_secondary:.0f}$ (n={comp['n_pares']} pares)",
+            f"- Ahorro promedio al **comprar** {tier_usd:.0f}$ vs {tier_secondary:.0f}$: `{comp['ahorro_compra_ves_media']:+.3f} VES/USDT` (`{comp['ahorro_compra_pct_media']:+.3f}%`)",
+            f"- Ventaja promedio al **vender** {tier_usd:.0f}$ vs {tier_secondary:.0f}$: `{comp['ventaja_venta_ves_media']:+.3f} VES/USDT` (`{comp['ventaja_venta_pct_media']:+.3f}%`)",
+            f"- Spread medio {tier_usd:.0f}$: `{comp['spread_a_medio']:.3f}%` vs {tier_secondary:.0f}$: `{comp['spread_b_medio']:.3f}%`",
+        ]
+
+    return "\n".join(lineas) + "\n"
+
+
+def generar_paquete_exportacion_zip(
+    tier_usd: float | None = None,
+    tier_secondary: float | None = None,
+    db_path: str = DB_PATH,
+) -> io.BytesIO:
+    """Genera un archivo ZIP en memoria con los 7 CSVs estadísticos + resumen Markdown."""
+    cfg = get_env_config()
+    tier_usd = float(tier_usd if tier_usd is not None else cfg["primary_usd"])
+    tier_secondary = float(tier_secondary if tier_secondary is not None else cfg["secondary_usd"])
+
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        df_propio = pd.read_sql_query(
+            "SELECT * FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC",
+            conn,
+        )
+
+    ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
+    pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    ciclos, pdom = calcular_perfil_mensual(tier_usd=tier_usd, db_path=db_path)
+    mat = calcular_matriz_dia_hora(tier_usd=tier_usd, db_path=db_path)
+    comp = calcular_comparativa_tiers(tier_a=tier_usd, tier_b=tier_secondary, db_path=db_path)
+    resumen_md = generar_resumen_markdown(tier_usd=tier_usd, tier_secondary=tier_secondary, db_path=db_path)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("1_muestras_propias_bdv.csv", df_propio.to_csv(index=False))
+        zf.writestr("2_estadistica_por_hora_0_23.csv", ph.to_csv(index=False))
+        zf.writestr("3_estadistica_dia_semana.csv", pdow.to_csv(index=False))
+        zf.writestr("4_estadistica_ciclos_quincenales.csv", ciclos.to_csv(index=False))
+        zf.writestr("5_estadistica_dia_mes_1_31.csv", pdom.to_csv(index=False))
+        zf.writestr("6_matriz_dia_x_hora_7x24.csv", mat.get("buy_matrix", pd.DataFrame()).to_csv(index=True))
+        zf.writestr("7_comparativa_500_vs_50_bdv.csv", comp.get("df_pares", pd.DataFrame()).to_csv(index=False))
+        zf.writestr("8_resumen_estadistico.md", resumen_md)
+
+    buf.seek(0)
+    return buf

@@ -1,3 +1,24 @@
-.env
-__pycache__/
+# Entorno Virtual
+venv/
 .venv/
+env/
+
+# Variables de Entorno (SEGURIDAD)
+.env
+
+# Archivos temporales / base binaria local
+grafica_temp.png
+monitor.db
+monitor.db-wal
+monitor.db-shm
+*.zip
+
+# Python basura y caché
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDEs y Editores
+.vscode/
+.idea/
+*.swp
