@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import datetime
 import io
+import json
 import math
+import os
+import tempfile
 import zipfile
+from pathlib import Path
 from typing import Any
+
+if os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+    os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "matplotlib"))
 
 import matplotlib
 matplotlib.use("Agg")
@@ -16,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from collector import (
+    BASE_DIR,
     DB_PATH,
     UTC_TZ,
     VET_TZ,
@@ -28,6 +36,8 @@ from collector import (
     leer_estado_bot,
     now_vet,
 )
+
+PERFILES_CACHE_PATH = BASE_DIR / "datos" / "perfiles_precalculados.json"
 
 DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 DIAS_CORTO = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
@@ -199,8 +209,89 @@ def _stats_grupo(df: pd.DataFrame, col_val: str, group_col: str, buy_sign_neg: b
     return out
 
 
-def calcular_perfil_horario(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
+def _round_records(df: pd.DataFrame, decimals: int = 4) -> list[dict[str, Any]]:
+    records = df.to_dict(orient="records")
+    clean: list[dict[str, Any]] = []
+    for row in records:
+        out: dict[str, Any] = {}
+        for k, v in row.items():
+            if isinstance(v, (float, np.floating)):
+                out[str(k)] = None if (math.isnan(float(v)) or math.isinf(float(v))) else round(float(v), decimals)
+            elif isinstance(v, (int, np.integer)):
+                out[str(k)] = int(v)
+            elif pd.isna(v):
+                out[str(k)] = None
+            else:
+                out[str(k)] = str(v) if not isinstance(v, str) else v
+        clean.append(out)
+    return clean
+
+
+def _db_tiene_seed_intradia(db_path: str = DB_PATH) -> bool:
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT 1 FROM cotizaciones WHERE origen = 'seed_intradia' LIMIT 1").fetchone()
+    return row is not None
+
+
+def _leer_perfiles_cache() -> dict[str, Any] | None:
+    if not PERFILES_CACHE_PATH.exists():
+        return None
+    try:
+        data = json.loads(PERFILES_CACHE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception as e:
+        print(f"[!] Error leyendo perfiles_precalculados.json: {e}")
+        return None
+
+
+def _reconstruir_matriz(records: list[dict[str, Any]]) -> pd.DataFrame:
+    if not records:
+        return pd.DataFrame()
+    df = pd.DataFrame(records)
+    idx_col = "dow" if "dow" in df.columns else ("index" if "index" in df.columns else df.columns[0])
+    df = df.set_index(idx_col)
+    df.columns = [int(c) if str(c).isdigit() else c for c in df.columns]
+    return df.reindex(index=DIAS_CORTO, columns=list(range(24)))
+
+
+def guardar_perfiles_precalculados(tier_usd: float = 500.0, db_path: str = DB_PATH) -> Path:
+    """Guarda perfiles estadísticos compactos en datos/perfiles_precalculados.json (~15 KB) para Vercel."""
+    ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path, usar_cache=False)
+    pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path, usar_cache=False)
+    ciclos, pdom = calcular_perfil_mensual(tier_usd=tier_usd, db_path=db_path, usar_cache=False)
+    mat = calcular_matriz_dia_hora(tier_usd=tier_usd, db_path=db_path, usar_cache=False)
+
+    bm = mat.get("buy_matrix", pd.DataFrame())
+    sm = mat.get("sell_matrix", pd.DataFrame())
+    payload = {
+        "generado_vet": now_vet().strftime("%Y-%m-%d %H:%M:%S"),
+        "tier_usd": float(tier_usd),
+        "horario": _round_records(ph),
+        "dia_semana": _round_records(pdow),
+        "ciclos": _round_records(ciclos),
+        "dias_mes": _round_records(pdom),
+        "buy_matrix": _round_records(bm.reset_index().rename(columns={"index": "dow"})) if not bm.empty else [],
+        "sell_matrix": _round_records(sm.reset_index().rename(columns={"index": "dow"})) if not sm.empty else [],
+        "top_compra": _round_records(mat.get("top_compra", pd.DataFrame())),
+        "top_venta": _round_records(mat.get("top_venta", pd.DataFrame())),
+    }
+    PERFILES_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PERFILES_CACHE_PATH.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return PERFILES_CACHE_PATH
+
+
+def calcular_perfil_horario(
+    tier_usd: float = 500.0,
+    db_path: str = DB_PATH,
+    usar_cache: bool = True,
+) -> pd.DataFrame:
     """Calcula perfil estadístico completo para las 24 horas (00–23 VET) sin sesgo inflacionario."""
+    if usar_cache and PERFILES_CACHE_PATH.exists() and not _db_tiene_seed_intradia(db_path):
+        cache = _leer_perfiles_cache()
+        if cache and cache.get("horario"):
+            return pd.DataFrame(cache["horario"])
+
     df = _cargar_serie_intradia(tier_usd=tier_usd, db_path=db_path)
     cols = [
         "hora", "n_muestras", "n_dias",
@@ -262,8 +353,17 @@ def calcular_perfil_horario(tier_usd: float = 500.0, db_path: str = DB_PATH) -> 
     return pd.DataFrame(rows, columns=cols)
 
 
-def calcular_perfil_dia_semana(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
+def calcular_perfil_dia_semana(
+    tier_usd: float = 500.0,
+    db_path: str = DB_PATH,
+    usar_cache: bool = True,
+) -> pd.DataFrame:
     """Calcula perfil estadístico desestacionalizado por día de la semana (0=Lunes..6=Domingo)."""
+    if usar_cache and PERFILES_CACHE_PATH.exists() and not _db_tiene_seed_intradia(db_path):
+        cache = _leer_perfiles_cache()
+        if cache and cache.get("dia_semana"):
+            return pd.DataFrame(cache["dia_semana"])
+
     daily = _cargar_serie_diaria_dedup(tier_usd=tier_usd, db_path=db_path)
     cols = [
         "dow", "dia_nombre", "n_dias", "brecha_buy_media",
@@ -304,8 +404,14 @@ def calcular_perfil_dia_semana(tier_usd: float = 500.0, db_path: str = DB_PATH) 
 def calcular_perfil_mensual(
     tier_usd: float = 500.0,
     db_path: str = DB_PATH,
+    usar_cache: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Devuelve (df_ciclos_quincenales, df_dias_mes_1_31) desestacionalizados."""
+    if usar_cache and PERFILES_CACHE_PATH.exists() and not _db_tiene_seed_intradia(db_path):
+        cache = _leer_perfiles_cache()
+        if cache and cache.get("ciclos") is not None and cache.get("dias_mes") is not None:
+            return pd.DataFrame(cache["ciclos"]), pd.DataFrame(cache["dias_mes"])
+
     daily = _cargar_serie_diaria_dedup(tier_usd=tier_usd, db_path=db_path).dropna(subset=["brecha_rel_15d"]).copy()
     if daily.empty:
         return pd.DataFrame(), pd.DataFrame()
@@ -329,8 +435,22 @@ def calcular_perfil_mensual(
     return c_stats, d_stats
 
 
-def calcular_matriz_dia_hora(tier_usd: float = 500.0, db_path: str = DB_PATH) -> dict[str, Any]:
+def calcular_matriz_dia_hora(
+    tier_usd: float = 500.0,
+    db_path: str = DB_PATH,
+    usar_cache: bool = True,
+) -> dict[str, Any]:
     """Combina efecto día de semana + desviación intradía (dow, hora) en matrices 7x24 y rankings Top 5."""
+    if usar_cache and PERFILES_CACHE_PATH.exists() and not _db_tiene_seed_intradia(db_path):
+        cache = _leer_perfiles_cache()
+        if cache and cache.get("buy_matrix"):
+            return {
+                "buy_matrix": _reconstruir_matriz(cache["buy_matrix"]),
+                "sell_matrix": _reconstruir_matriz(cache.get("sell_matrix", [])),
+                "top_compra": pd.DataFrame(cache.get("top_compra", [])),
+                "top_venta": pd.DataFrame(cache.get("top_venta", [])),
+            }
+
     df_intra = _cargar_serie_intradia(tier_usd=tier_usd, db_path=db_path)
     df_dow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
     if df_intra.empty or df_dow.empty:

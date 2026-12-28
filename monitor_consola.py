@@ -171,10 +171,34 @@ def main() -> None:
         default=None,
         help="Exporta Excel multi-pestaña (.xlsx) o paquete CSV (.zip si termina en .zip).",
     )
+    parser.add_argument(
+        "--webhook",
+        default=None,
+        help="Configura webhook de Telegram (URL https://...) o 'off' para desactivarlo.",
+    )
     args = parser.parse_args()
 
     init_db()
     cfg = get_env_config()
+
+    if args.webhook is not None:
+        import telebot
+        if not cfg["telegram_token"]:
+            print("[!] Falta TELEGRAM_TOKEN en .env")
+            sys.exit(1)
+        tb = telebot.TeleBot(cfg["telegram_token"], parse_mode="HTML")
+        if args.webhook.strip().lower() in ("off", "delete", "none", ""):
+            tb.remove_webhook()
+            print("[+] Webhook eliminado. Ya puedes usar app.py local en polling.")
+        else:
+            import hashlib, hmac
+            url = args.webhook.strip().rstrip("/")
+            if not url.endswith("/api/webhook"):
+                url += "/api/webhook"
+            secret = hmac.new(cfg["telegram_token"].encode("utf-8"), b"tg-webhook-bdv-v1", hashlib.sha256).hexdigest()[:32]
+            tb.set_webhook(url=url, secret_token=secret)
+            print(f"[+] Webhook configurado en: {url}")
+        return
 
     if args.seed:
         res = seed_historico()

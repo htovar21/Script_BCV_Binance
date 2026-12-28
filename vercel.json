@@ -1,0 +1,14 @@
+{
+  "functions": {
+    "api/webhook.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{venv/**,.venv/**,.git/**,*.db*,*.xlsx,*.zip,__pycache__/**}"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/",
+      "destination": "/api/webhook"
+    }
+  ]
+}

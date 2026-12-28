@@ -17,6 +17,7 @@ import app as bot_app
 from analytics import (
     evaluar_senal_actual,
     generar_dashboard_temporal,
+    guardar_perfiles_precalculados,
     verificar_y_registrar_alerta,
 )
 from collector import (
@@ -53,24 +54,30 @@ def preparar_datos() -> None:
         print("[*] Sin seed_intradia en caché; ejecutando seed_historico() completo...")
         res = seed_historico()
         print(f"[+] Seed listo: {res['insertados']} | total={res['resumen']['total']:,}")
-        return
-
-    hoy = now_vet().date()
-    necesita_diario = n_diario == 0
-    if max_diario:
-        try:
-            ult_fecha = datetime.date.fromisoformat(max_diario[:10])
-            if (hoy - ult_fecha).days > 2:
+    else:
+        hoy = now_vet().date()
+        necesita_diario = n_diario == 0
+        if max_diario:
+            try:
+                ult_fecha = datetime.date.fromisoformat(max_diario[:10])
+                if (hoy - ult_fecha).days > 2:
+                    necesita_diario = True
+            except ValueError:
                 necesita_diario = True
-        except ValueError:
-            necesita_diario = True
 
-    if necesita_diario:
-        try:
-            ins = _seed_dolarapi()
-            print(f"[+] Refresco rápido seed_diario (DolarApi): +{ins} filas")
-        except Exception as e:
-            print(f"[!] No se pudo refrescar seed_diario: {e}")
+        if necesita_diario:
+            try:
+                ins = _seed_dolarapi()
+                print(f"[+] Refresco rápido seed_diario (DolarApi): +{ins} filas")
+            except Exception as e:
+                print(f"[!] No se pudo refrescar seed_diario: {e}")
+
+    try:
+        cfg = get_env_config()
+        p_cache = guardar_perfiles_precalculados(tier_usd=cfg["primary_usd"])
+        print(f"[+] Perfiles precalculados actualizados: {p_cache.name} ({p_cache.stat().st_size:,} bytes)")
+    except Exception as e:
+        print(f"[!] Error generando perfiles_precalculados.json: {e}")
 
 
 def procesar_updates_pendientes(bot_instance) -> int:
@@ -85,7 +92,7 @@ def procesar_updates_pendientes(bot_instance) -> int:
     except Exception as e:
         msg = str(e)
         if "409" in msg or "Conflict" in msg:
-            print("[i] Bot local (app.py) activo en polling; se omiten updates pendientes.")
+            print("[i] Webhook en tiempo real activo; los comandos se atienden vía Vercel.")
         else:
             print(f"[!] Error leyendo updates de Telegram: {e}")
         return 0

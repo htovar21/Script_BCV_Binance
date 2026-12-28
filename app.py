@@ -19,6 +19,7 @@ from analytics import (
     verificar_y_registrar_alerta,
 )
 from collector import (
+    IS_SERVERLESS,
     get_alertas_activas,
     get_env_config,
     get_resumen_db,
@@ -44,7 +45,7 @@ CFG = get_env_config()
 TOKEN = CFG["telegram_token"]
 CHAT_ID_AUTORIZADO = CFG["telegram_chat_id"]
 
-bot = telebot.TeleBot(TOKEN, parse_mode="HTML") if TOKEN else None
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML", threaded=not IS_SERVERLESS) if TOKEN else None
 
 
 def es_usuario_autorizado(chat_id: int | str) -> bool:

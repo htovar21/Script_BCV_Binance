@@ -9,6 +9,9 @@ import json
 import os
 import sqlite3
 import statistics
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -28,7 +31,21 @@ DB_PATH = str(BASE_DIR / "monitor.db")
 LEGACY_CSV_PATH = str(BASE_DIR / "historial.csv")
 DATOS_DIR = BASE_DIR / "datos"
 PROPIO_CSV_PATH = DATOS_DIR / "cotizaciones_bdv.csv"
-ESTADO_JSON_PATH = DATOS_DIR / "estado_bot.json"
+BUNDLED_ESTADO_JSON_PATH = DATOS_DIR / "estado_bot.json"
+ESTADO_JSON_PATH = BUNDLED_ESTADO_JSON_PATH
+RAW_BDV_CSV_URL = "https://raw.githubusercontent.com/htovar21/Script_BCV_Binance/main/datos/cotizaciones_bdv.csv"
+
+IS_SERVERLESS = bool(
+    os.getenv("VERCEL")
+    or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
+    or not os.access(BASE_DIR, os.W_OK)
+)
+RUNTIME_DIR = Path(tempfile.gettempdir()) / "binance_monitor" if IS_SERVERLESS else BASE_DIR
+SYNC_STAMP_PATH = RUNTIME_DIR / ".sync_ts"
+if IS_SERVERLESS:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    DB_PATH = str(RUNTIME_DIR / "monitor.db")
+    ESTADO_JSON_PATH = RUNTIME_DIR / "estado_bot.json"
 
 COT_COLUMNS = [
     "ts_utc", "ts_vet", "tier_usd", "pay_type", "monto_ves_filtro",
@@ -221,10 +238,11 @@ def leer_estado_bot() -> dict[str, Any]:
         "ultimo_reporte_utc": "",
         "ultimo_dashboard_fecha": "",
     }
-    if not ESTADO_JSON_PATH.exists():
+    origen_json = ESTADO_JSON_PATH if ESTADO_JSON_PATH.exists() else BUNDLED_ESTADO_JSON_PATH
+    if not origen_json.exists():
         return default
     try:
-        data = json.loads(ESTADO_JSON_PATH.read_text(encoding="utf-8"))
+        data = json.loads(origen_json.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             for k in default:
                 if k in data:
@@ -235,7 +253,7 @@ def leer_estado_bot() -> dict[str, Any]:
 
 
 def guardar_estado_bot(updates: dict[str, Any]) -> dict[str, Any]:
-    """Actualiza y persiste estado anónimo en datos/estado_bot.json."""
+    """Actualiza y persiste estado anónimo en datos/estado_bot.json (o /tmp en serverless)."""
     allowed_keys = {
         "alertas_activas",
         "last_update_id",
@@ -247,7 +265,7 @@ def guardar_estado_bot(updates: dict[str, Any]) -> dict[str, Any]:
     for k, v in updates.items():
         if k in allowed_keys:
             estado[k] = v
-    DATOS_DIR.mkdir(parents=True, exist_ok=True)
+    ESTADO_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
     ESTADO_JSON_PATH.write_text(
         json.dumps(estado, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -508,6 +526,8 @@ def recolectar_muestra(
     tiers_usd = tiers_usd if tiers_usd is not None else cfg["tiers_usd"]
     pay_types = pay_types if pay_types is not None else cfg["pay_types"]
     pay_type_str = ",".join(pay_types)
+    if IS_SERVERLESS:
+        actualizar_archivos_git = False
 
     bcv, bcv_fuente = fetch_bcv_rate(db_path=db_path)
     if bcv is None:
@@ -522,11 +542,26 @@ def recolectar_muestra(
     resultados: list[dict[str, Any]] = []
     tuplas: list[tuple[Any, ...]] = []
 
-    for tier in tiers_usd:
+    # Consultar en paralelo BUY/SELL para todos los tickets (baja latencia ~3.5s -> ~0.8s)
+    obs: dict[tuple[int, str], dict[str, Any] | None] = {}
+    with ThreadPoolExecutor(max_workers=max(2, min(4, len(tiers_usd) * 2))) as ex:
+        futuros = {}
+        for idx, tier in enumerate(tiers_usd):
+            monto_ves = round(bcv * float(tier), 2)
+            for tt in ("BUY", "SELL"):
+                futuros[(idx, tt)] = ex.submit(fetch_binance_orderbook, tt, monto_ves, pay_types)
+        for key, fut in futuros.items():
+            try:
+                obs[key] = fut.result()
+            except Exception as e:
+                print(f"[!] Error futuro Binance P2P {key}: {e}")
+                obs[key] = None
+
+    for idx, tier in enumerate(tiers_usd):
         tier_f = float(tier)
         monto_ves = round(bcv * tier_f, 2)
-        buy_ob = fetch_binance_orderbook("BUY", monto_ves, pay_types=pay_types)
-        sell_ob = fetch_binance_orderbook("SELL", monto_ves, pay_types=pay_types)
+        buy_ob = obs.get((idx, "BUY"))
+        sell_ob = obs.get((idx, "SELL"))
 
         if buy_ob is None and sell_ob is None:
             print(f"[!] Sin datos Binance P2P para tier {tier_f:.0f} USD ({monto_ves:.0f} VES).")
@@ -599,6 +634,55 @@ def _parse_int_opt(val: Any) -> int | None:
         return None
 
 
+def _importar_propio_csv_texto(text: str, db_path: str = DB_PATH) -> int:
+    rows_to_insert: list[tuple[Any, ...]] = []
+    reader = csv.DictReader(io.StringIO(text))
+    for raw in reader:
+        if not raw.get("ts_utc") or not raw.get("bcv"):
+            continue
+        rec = {
+            "ts_utc": raw["ts_utc"],
+            "ts_vet": raw["ts_vet"],
+            "tier_usd": float(raw["tier_usd"]),
+            "pay_type": raw.get("pay_type") or "BancoDeVenezuela",
+            "monto_ves_filtro": _parse_float_opt(raw.get("monto_ves_filtro")),
+            "bcv": float(raw["bcv"]),
+            "bcv_fuente": raw.get("bcv_fuente") or "live",
+            "p2p_buy_best": _parse_float_opt(raw.get("p2p_buy_best")),
+            "p2p_buy_median": _parse_float_opt(raw.get("p2p_buy_median")),
+            "p2p_buy_vwap": _parse_float_opt(raw.get("p2p_buy_vwap")),
+            "p2p_buy_min5": _parse_float_opt(raw.get("p2p_buy_min5")),
+            "p2p_buy_max5": _parse_float_opt(raw.get("p2p_buy_max5")),
+            "p2p_buy_std5": _parse_float_opt(raw.get("p2p_buy_std5")),
+            "p2p_buy_liq10_usdt": _parse_float_opt(raw.get("p2p_buy_liq10_usdt")),
+            "p2p_buy_ads_total": _parse_int_opt(raw.get("p2p_buy_ads_total")),
+            "p2p_sell_best": _parse_float_opt(raw.get("p2p_sell_best")),
+            "p2p_sell_median": _parse_float_opt(raw.get("p2p_sell_median")),
+            "p2p_sell_vwap": _parse_float_opt(raw.get("p2p_sell_vwap")),
+            "p2p_sell_min5": _parse_float_opt(raw.get("p2p_sell_min5")),
+            "p2p_sell_max5": _parse_float_opt(raw.get("p2p_sell_max5")),
+            "p2p_sell_std5": _parse_float_opt(raw.get("p2p_sell_std5")),
+            "p2p_sell_liq10_usdt": _parse_float_opt(raw.get("p2p_sell_liq10_usdt")),
+            "p2p_sell_ads_total": _parse_int_opt(raw.get("p2p_sell_ads_total")),
+            "spread_ves": _parse_float_opt(raw.get("spread_ves")),
+            "spread_pct": _parse_float_opt(raw.get("spread_pct")),
+            "brecha_buy_pct": _parse_float_opt(raw.get("brecha_buy_pct")),
+            "brecha_sell_pct": _parse_float_opt(raw.get("brecha_sell_pct")),
+            "factor_buy": _parse_float_opt(raw.get("factor_buy")),
+            "factor_sell": _parse_float_opt(raw.get("factor_sell")),
+            "origen": raw.get("origen") or "propio",
+        }
+        rows_to_insert.append(_row_tuple(rec))
+    if not rows_to_insert:
+        return 0
+    with get_conn(db_path) as conn:
+        before = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'propio'").fetchone()[0]
+        conn.executemany(INSERT_COT_SQL, rows_to_insert)
+        conn.commit()
+        after = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'propio'").fetchone()[0]
+    return int(after - before)
+
+
 def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
     """Sincroniza bidireccionalmente historial.csv, datos/cotizaciones_bdv.csv y monitor.db."""
     init_db(db_path)
@@ -606,52 +690,17 @@ def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
     importados_bdv = 0
 
     if PROPIO_CSV_PATH.exists():
-        rows_to_insert: list[tuple[Any, ...]] = []
-        with PROPIO_CSV_PATH.open("r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            for raw in reader:
-                if not raw.get("ts_utc") or not raw.get("bcv"):
-                    continue
-                rec = {
-                    "ts_utc": raw["ts_utc"],
-                    "ts_vet": raw["ts_vet"],
-                    "tier_usd": float(raw["tier_usd"]),
-                    "pay_type": raw.get("pay_type") or "BancoDeVenezuela",
-                    "monto_ves_filtro": _parse_float_opt(raw.get("monto_ves_filtro")),
-                    "bcv": float(raw["bcv"]),
-                    "bcv_fuente": raw.get("bcv_fuente") or "live",
-                    "p2p_buy_best": _parse_float_opt(raw.get("p2p_buy_best")),
-                    "p2p_buy_median": _parse_float_opt(raw.get("p2p_buy_median")),
-                    "p2p_buy_vwap": _parse_float_opt(raw.get("p2p_buy_vwap")),
-                    "p2p_buy_min5": _parse_float_opt(raw.get("p2p_buy_min5")),
-                    "p2p_buy_max5": _parse_float_opt(raw.get("p2p_buy_max5")),
-                    "p2p_buy_std5": _parse_float_opt(raw.get("p2p_buy_std5")),
-                    "p2p_buy_liq10_usdt": _parse_float_opt(raw.get("p2p_buy_liq10_usdt")),
-                    "p2p_buy_ads_total": _parse_int_opt(raw.get("p2p_buy_ads_total")),
-                    "p2p_sell_best": _parse_float_opt(raw.get("p2p_sell_best")),
-                    "p2p_sell_median": _parse_float_opt(raw.get("p2p_sell_median")),
-                    "p2p_sell_vwap": _parse_float_opt(raw.get("p2p_sell_vwap")),
-                    "p2p_sell_min5": _parse_float_opt(raw.get("p2p_sell_min5")),
-                    "p2p_sell_max5": _parse_float_opt(raw.get("p2p_sell_max5")),
-                    "p2p_sell_std5": _parse_float_opt(raw.get("p2p_sell_std5")),
-                    "p2p_sell_liq10_usdt": _parse_float_opt(raw.get("p2p_sell_liq10_usdt")),
-                    "p2p_sell_ads_total": _parse_int_opt(raw.get("p2p_sell_ads_total")),
-                    "spread_ves": _parse_float_opt(raw.get("spread_ves")),
-                    "spread_pct": _parse_float_opt(raw.get("spread_pct")),
-                    "brecha_buy_pct": _parse_float_opt(raw.get("brecha_buy_pct")),
-                    "brecha_sell_pct": _parse_float_opt(raw.get("brecha_sell_pct")),
-                    "factor_buy": _parse_float_opt(raw.get("factor_buy")),
-                    "factor_sell": _parse_float_opt(raw.get("factor_sell")),
-                    "origen": raw.get("origen") or "propio",
-                }
-                rows_to_insert.append(_row_tuple(rec))
-        if rows_to_insert:
-            with get_conn(db_path) as conn:
-                before = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'propio'").fetchone()[0]
-                conn.executemany(INSERT_COT_SQL, rows_to_insert)
-                conn.commit()
-                after = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'propio'").fetchone()[0]
-                importados_bdv = int(after - before)
+        importados_bdv = _importar_propio_csv_texto(
+            PROPIO_CSV_PATH.read_text(encoding="utf-8-sig"),
+            db_path=db_path,
+        )
+
+    if IS_SERVERLESS:
+        return {
+            "legacy_importados": legacy_new,
+            "bdv_importados": importados_bdv,
+            "bdv_exportados": 0,
+        }
 
     # Exportar filas 'propio' de SQLite a datos/cotizaciones_bdv.csv si faltan
     existing_keys: set[tuple[str, float, str]] = set()
@@ -686,6 +735,35 @@ def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
         "bdv_importados": importados_bdv,
         "bdv_exportados": len(missing_rows),
     }
+
+
+def sincronizar_rapido_serverless(db_path: str = DB_PATH, ttl_sec: int = 600) -> None:
+    """Sincroniza /tmp SQLite en modo serverless (empaquetados + último BDV CSV de GitHub, TTL 10 min)."""
+    init_db(db_path)
+    if SYNC_STAMP_PATH.exists():
+        try:
+            age = time.time() - float(SYNC_STAMP_PATH.read_text(encoding="utf-8").strip())
+            if age < ttl_sec:
+                with get_conn(db_path) as conn:
+                    has_rows = conn.execute("SELECT 1 FROM cotizaciones LIMIT 1").fetchone()
+                if has_rows:
+                    return
+        except Exception:
+            pass
+
+    sincronizar_archivos_y_db(db_path=db_path)
+    try:
+        res = requests.get(RAW_BDV_CSV_URL, headers=HTTP_HEADERS, timeout=2.5)
+        if res.status_code == 200 and res.text.startswith("ts_utc,"):
+            _importar_propio_csv_texto(res.text, db_path=db_path)
+    except Exception as e:
+        print(f"[!] Sync raw BDV CSV omitido: {e}")
+
+    try:
+        SYNC_STAMP_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SYNC_STAMP_PATH.write_text(str(time.time()), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def migrar_csv_legacy(csv_path: str = LEGACY_CSV_PATH, db_path: str = DB_PATH) -> int:
