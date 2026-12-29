@@ -1,3 +1,4 @@
 ts_vet,bcv,precio_compra_bs,precio_venta_bs,corto_ventana,corto_cambio_pct,corto_bs,pred_24h_pct,pred_24h_bs,rango_24h_p25_bs,rango_24h_p75_bs,prob_subida_24h_pct,direccion_24h,pred_48h_pct,pred_48h_bs,prob_subida_48h_pct,hit_rate_24h_pct
 2026-12-28T13:08:57-04:00,949.2226,1107.0,1101.5,Hoy en la tarde (3–6 PM),0.34,1110.76,1.605,1124.77,1111.89,1130.08,83.8,sube,2.345,1132.96,77.2,63.0
 2026-12-28T20:11:52-04:00,950.0484,1100.16,1095.8,Mañana temprano (8–10 AM),0.024,1100.43,1.332,1114.81,1102.02,1120.09,79.2,sube,2.111,1123.38,77.2,63.0
+2026-12-29T03:07:46-04:00,950.0484,1107.88,1098.48,Hoy en la tarde (3–6 PM),0.279,1110.97,0.523,1113.68,1100.73,1118.91,57.6,sube,0.508,1113.5,47.7,63.1
