@@ -1,4 +1,4 @@
-"""Recolección resiliente de BCV y Binance P2P (VES), almacenamiento SQLite WAL y backfill histórico."""
+"""Recolección resiliente de BCV y Binance P2P (VES), capa dual Neon Postgres / SQLite, filtro anti-carnada y CRUD."""
 
 from __future__ import annotations
 
@@ -21,6 +21,13 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None  # type: ignore[assignment]
+    dict_row = None  # type: ignore[assignment]
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -57,6 +64,14 @@ COT_COLUMNS = [
     "p2p_sell_max5", "p2p_sell_std5", "p2p_sell_liq10_usdt", "p2p_sell_ads_total",
     "spread_ves", "spread_pct", "brecha_buy_pct", "brecha_sell_pct",
     "factor_buy", "factor_sell", "origen",
+    "p2p_buy_exec", "p2p_sell_exec", "pagomovil_buy", "pagomovil_sell",
+]
+
+EXTRA_COT_COLUMNS = [
+    ("p2p_buy_exec", "REAL"),
+    ("p2p_sell_exec", "REAL"),
+    ("pagomovil_buy", "REAL"),
+    ("pagomovil_sell", "REAL"),
 ]
 
 try:
@@ -79,6 +94,20 @@ HTTP_HEADERS = {
     ),
     "Accept": "*/*",
 }
+
+_INITIALIZED_DBS: set[str] = set()
+
+
+def _get_pg_url() -> str:
+    return (os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or "").strip()
+
+
+def usar_postgres() -> bool:
+    return bool(_get_pg_url()) and psycopg is not None
+
+
+def motor_db_actual() -> str:
+    return "postgres" if usar_postgres() else "sqlite"
 
 
 def get_env_config() -> dict[str, Any]:
@@ -132,106 +161,321 @@ def get_conn(db_path: str = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def _pg_conn() -> Any:
+    return psycopg.connect(_get_pg_url(), row_factory=dict_row, connect_timeout=10)
+
+
+def _adapt_sql_pg(sql: str) -> str:
+    return sql.replace("?", "%s")
+
+
+def db_execute(sql: str, params: tuple[Any, ...] | list[Any] = (), db_path: str = DB_PATH) -> None:
+    if usar_postgres():
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(_adapt_sql_pg(sql), tuple(params))
+            conn.commit()
+    else:
+        with get_conn(db_path) as conn:
+            conn.execute(sql, tuple(params))
+            conn.commit()
+
+
+def db_executemany(sql: str, rows: list[tuple[Any, ...]], db_path: str = DB_PATH) -> None:
+    if not rows:
+        return
+    if usar_postgres():
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(_adapt_sql_pg(sql), rows)
+            conn.commit()
+    else:
+        with get_conn(db_path) as conn:
+            conn.executemany(sql, rows)
+            conn.commit()
+
+
+def db_fetchone(
+    sql: str,
+    params: tuple[Any, ...] | list[Any] = (),
+    db_path: str = DB_PATH,
+) -> dict[str, Any] | None:
+    if usar_postgres():
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(_adapt_sql_pg(sql), tuple(params))
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+    else:
+        with get_conn(db_path) as conn:
+            row = conn.execute(sql, tuple(params)).fetchone()
+            return dict(row) if row is not None else None
+
+
+def db_fetchall(
+    sql: str,
+    params: tuple[Any, ...] | list[Any] = (),
+    db_path: str = DB_PATH,
+) -> list[dict[str, Any]]:
+    if usar_postgres():
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(_adapt_sql_pg(sql), tuple(params))
+                return [dict(r) for r in cur.fetchall()]
+    else:
+        with get_conn(db_path) as conn:
+            return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+
+
+def db_read_df(
+    sql: str,
+    params: tuple[Any, ...] | list[Any] = (),
+    db_path: str = DB_PATH,
+) -> pd.DataFrame:
+    rows = db_fetchall(sql, params=params, db_path=db_path)
+    return pd.DataFrame(rows)
+
+
 def init_db(db_path: str = DB_PATH) -> None:
-    """Crea tablas e índices necesarios si no existen."""
-    with get_conn(db_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cotizaciones (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_utc TEXT NOT NULL,
-                ts_vet TEXT NOT NULL,
-                tier_usd REAL NOT NULL,
-                pay_type TEXT NOT NULL,
-                monto_ves_filtro REAL,
-                bcv REAL NOT NULL,
-                bcv_fuente TEXT NOT NULL,
-                p2p_buy_best REAL,
-                p2p_buy_median REAL,
-                p2p_buy_vwap REAL,
-                p2p_buy_min5 REAL,
-                p2p_buy_max5 REAL,
-                p2p_buy_std5 REAL,
-                p2p_buy_liq10_usdt REAL,
-                p2p_buy_ads_total INTEGER,
-                p2p_sell_best REAL,
-                p2p_sell_median REAL,
-                p2p_sell_vwap REAL,
-                p2p_sell_min5 REAL,
-                p2p_sell_max5 REAL,
-                p2p_sell_std5 REAL,
-                p2p_sell_liq10_usdt REAL,
-                p2p_sell_ads_total INTEGER,
-                spread_ves REAL,
-                spread_pct REAL,
-                brecha_buy_pct REAL,
-                brecha_sell_pct REAL,
-                factor_buy REAL,
-                factor_sell REAL,
-                origen TEXT NOT NULL
+    """Crea y migra tablas e índices en Neon Postgres o SQLite sin perder datos."""
+    key = "pg:" + _get_pg_url()[:40] if usar_postgres() else f"sq:{db_path}"
+    if key in _INITIALIZED_DBS:
+        if usar_postgres() or Path(db_path).exists():
+            return
+
+    if usar_postgres():
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cotizaciones (
+                        id SERIAL PRIMARY KEY,
+                        ts_utc TEXT NOT NULL,
+                        ts_vet TEXT NOT NULL,
+                        tier_usd DOUBLE PRECISION NOT NULL,
+                        pay_type TEXT NOT NULL,
+                        monto_ves_filtro DOUBLE PRECISION,
+                        bcv DOUBLE PRECISION NOT NULL,
+                        bcv_fuente TEXT NOT NULL,
+                        p2p_buy_best DOUBLE PRECISION,
+                        p2p_buy_median DOUBLE PRECISION,
+                        p2p_buy_vwap DOUBLE PRECISION,
+                        p2p_buy_min5 DOUBLE PRECISION,
+                        p2p_buy_max5 DOUBLE PRECISION,
+                        p2p_buy_std5 DOUBLE PRECISION,
+                        p2p_buy_liq10_usdt DOUBLE PRECISION,
+                        p2p_buy_ads_total INTEGER,
+                        p2p_sell_best DOUBLE PRECISION,
+                        p2p_sell_median DOUBLE PRECISION,
+                        p2p_sell_vwap DOUBLE PRECISION,
+                        p2p_sell_min5 DOUBLE PRECISION,
+                        p2p_sell_max5 DOUBLE PRECISION,
+                        p2p_sell_std5 DOUBLE PRECISION,
+                        p2p_sell_liq10_usdt DOUBLE PRECISION,
+                        p2p_sell_ads_total INTEGER,
+                        spread_ves DOUBLE PRECISION,
+                        spread_pct DOUBLE PRECISION,
+                        brecha_buy_pct DOUBLE PRECISION,
+                        brecha_sell_pct DOUBLE PRECISION,
+                        factor_buy DOUBLE PRECISION,
+                        factor_sell DOUBLE PRECISION,
+                        origen TEXT NOT NULL,
+                        p2p_buy_exec DOUBLE PRECISION,
+                        p2p_sell_exec DOUBLE PRECISION,
+                        pagomovil_buy DOUBLE PRECISION,
+                        pagomovil_sell DOUBLE PRECISION
+                    )
+                    """
+                )
+                for col_name, col_type in EXTRA_COT_COLUMNS:
+                    pg_type = "DOUBLE PRECISION" if col_type == "REAL" else col_type
+                    cur.execute(f"ALTER TABLE cotizaciones ADD COLUMN IF NOT EXISTS {col_name} {pg_type}")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_cot_uniq "
+                    "ON cotizaciones(ts_utc, tier_usd, pay_type, origen)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_cot_origen_ts "
+                    "ON cotizaciones(origen, tier_usd, ts_vet)"
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS alertas_log (
+                        id SERIAL PRIMARY KEY,
+                        ts_utc TEXT NOT NULL,
+                        ts_vet TEXT NOT NULL,
+                        tipo TEXT NOT NULL,
+                        tier_usd DOUBLE PRECISION,
+                        precio DOUBLE PRECISION,
+                        bcv DOUBLE PRECISION,
+                        brecha_pct DOUBLE PRECISION,
+                        zscore DOUBLE PRECISION,
+                        percentil DOUBLE PRECISION,
+                        mensaje TEXT
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS config_estado (
+                        clave TEXT PRIMARY KEY,
+                        valor TEXT
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS metas_precio (
+                        id SERIAL PRIMARY KEY,
+                        ts_utc TEXT NOT NULL,
+                        ts_vet TEXT NOT NULL,
+                        tipo TEXT NOT NULL,
+                        precio_meta DOUBLE PRECISION NOT NULL,
+                        tier_usd DOUBLE PRECISION NOT NULL DEFAULT 500,
+                        activa INTEGER NOT NULL DEFAULT 1,
+                        cumplida_ts TEXT
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS operaciones_usuario (
+                        id SERIAL PRIMARY KEY,
+                        ts_utc TEXT NOT NULL,
+                        ts_vet TEXT NOT NULL,
+                        tipo TEXT NOT NULL,
+                        tasa_bs DOUBLE PRECISION NOT NULL,
+                        monto_usd DOUBLE PRECISION NOT NULL DEFAULT 500,
+                        activa INTEGER NOT NULL DEFAULT 1
+                    )
+                    """
+                )
+            conn.commit()
+    else:
+        with get_conn(db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cotizaciones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc TEXT NOT NULL,
+                    ts_vet TEXT NOT NULL,
+                    tier_usd REAL NOT NULL,
+                    pay_type TEXT NOT NULL,
+                    monto_ves_filtro REAL,
+                    bcv REAL NOT NULL,
+                    bcv_fuente TEXT NOT NULL,
+                    p2p_buy_best REAL,
+                    p2p_buy_median REAL,
+                    p2p_buy_vwap REAL,
+                    p2p_buy_min5 REAL,
+                    p2p_buy_max5 REAL,
+                    p2p_buy_std5 REAL,
+                    p2p_buy_liq10_usdt REAL,
+                    p2p_buy_ads_total INTEGER,
+                    p2p_sell_best REAL,
+                    p2p_sell_median REAL,
+                    p2p_sell_vwap REAL,
+                    p2p_sell_min5 REAL,
+                    p2p_sell_max5 REAL,
+                    p2p_sell_std5 REAL,
+                    p2p_sell_liq10_usdt REAL,
+                    p2p_sell_ads_total INTEGER,
+                    spread_ves REAL,
+                    spread_pct REAL,
+                    brecha_buy_pct REAL,
+                    brecha_sell_pct REAL,
+                    factor_buy REAL,
+                    factor_sell REAL,
+                    origen TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_cot_uniq
-            ON cotizaciones(ts_utc, tier_usd, pay_type, origen)
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_cot_origen_ts
-            ON cotizaciones(origen, tier_usd, ts_vet)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS alertas_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts_utc TEXT NOT NULL,
-                ts_vet TEXT NOT NULL,
-                tipo TEXT NOT NULL,
-                tier_usd REAL,
-                precio REAL,
-                bcv REAL,
-                brecha_pct REAL,
-                zscore REAL,
-                percentil REAL,
-                mensaje TEXT
+            existentes = {r["name"] for r in conn.execute("PRAGMA table_info(cotizaciones)").fetchall()}
+            for col_name, col_type in EXTRA_COT_COLUMNS:
+                if col_name not in existentes:
+                    conn.execute(f"ALTER TABLE cotizaciones ADD COLUMN {col_name} {col_type}")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_cot_uniq "
+                "ON cotizaciones(ts_utc, tier_usd, pay_type, origen)"
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS config_estado (
-                clave TEXT PRIMARY KEY,
-                valor TEXT
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cot_origen_ts "
+                "ON cotizaciones(origen, tier_usd, ts_vet)"
             )
-            """
-        )
-        conn.commit()
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alertas_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc TEXT NOT NULL,
+                    ts_vet TEXT NOT NULL,
+                    tipo TEXT NOT NULL,
+                    tier_usd REAL,
+                    precio REAL,
+                    bcv REAL,
+                    brecha_pct REAL,
+                    zscore REAL,
+                    percentil REAL,
+                    mensaje TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS config_estado (
+                    clave TEXT PRIMARY KEY,
+                    valor TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS metas_precio (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc TEXT NOT NULL,
+                    ts_vet TEXT NOT NULL,
+                    tipo TEXT NOT NULL,
+                    precio_meta REAL NOT NULL,
+                    tier_usd REAL NOT NULL DEFAULT 500,
+                    activa INTEGER NOT NULL DEFAULT 1,
+                    cumplida_ts TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operaciones_usuario (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc TEXT NOT NULL,
+                    ts_vet TEXT NOT NULL,
+                    tipo TEXT NOT NULL,
+                    tasa_bs REAL NOT NULL,
+                    monto_usd REAL NOT NULL DEFAULT 500,
+                    activa INTEGER NOT NULL DEFAULT 1
+                )
+                """
+            )
+            conn.commit()
+    _INITIALIZED_DBS.add(key)
 
 
 def get_config_valor(clave: str, default: str | None = None, db_path: str = DB_PATH) -> str | None:
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        row = conn.execute("SELECT valor FROM config_estado WHERE clave = ?", (clave,)).fetchone()
-        return row["valor"] if row else default
+    row = db_fetchone("SELECT valor FROM config_estado WHERE clave = ?", (clave,), db_path=db_path)
+    return row["valor"] if row else default
 
 
 def set_config_valor(clave: str, valor: str, db_path: str = DB_PATH) -> None:
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        conn.execute(
-            "INSERT INTO config_estado (clave, valor) VALUES (?, ?) "
-            "ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
-            (clave, str(valor)),
-        )
-        conn.commit()
+    db_execute(
+        "INSERT INTO config_estado (clave, valor) VALUES (?, ?) "
+        "ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
+        (clave, str(valor)),
+        db_path=db_path,
+    )
 
 
 def leer_estado_bot() -> dict[str, Any]:
-    """Lee estado anónimo persistente en datos/estado_bot.json (sin tokens ni chat_id)."""
+    """Lee estado anónimo persistente (Neon config_estado si hay Postgres, sino estado_bot.json)."""
     default: dict[str, Any] = {
         "alertas_activas": get_env_config()["alertas_activas_default"],
         "last_update_id": 0,
@@ -239,6 +483,19 @@ def leer_estado_bot() -> dict[str, Any]:
         "ultimo_reporte_utc": "",
         "ultimo_dashboard_fecha": "",
     }
+    if usar_postgres():
+        try:
+            raw = get_config_valor("estado_bot_json")
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    for k in default:
+                        if k in data:
+                            default[k] = data[k]
+                    return default
+        except Exception as e:
+            print(f"[!] Error leyendo estado en Postgres: {e}")
+
     origen_json = ESTADO_JSON_PATH if ESTADO_JSON_PATH.exists() else BUNDLED_ESTADO_JSON_PATH
     if not origen_json.exists():
         return default
@@ -254,7 +511,7 @@ def leer_estado_bot() -> dict[str, Any]:
 
 
 def guardar_estado_bot(updates: dict[str, Any]) -> dict[str, Any]:
-    """Actualiza y persiste estado anónimo en datos/estado_bot.json (o /tmp en serverless)."""
+    """Actualiza y persiste estado anónimo en Neon Postgres (si está activo) y estado_bot.json."""
     allowed_keys = {
         "alertas_activas",
         "last_update_id",
@@ -266,17 +523,23 @@ def guardar_estado_bot(updates: dict[str, Any]) -> dict[str, Any]:
     for k, v in updates.items():
         if k in allowed_keys:
             estado[k] = v
-    ESTADO_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    ESTADO_JSON_PATH.write_text(
-        json.dumps(estado, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    text = json.dumps(estado, indent=2, ensure_ascii=False) + "\n"
+    if usar_postgres():
+        try:
+            set_config_valor("estado_bot_json", text)
+        except Exception as e:
+            print(f"[!] Error guardando estado en Postgres: {e}")
+    try:
+        ESTADO_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ESTADO_JSON_PATH.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
     return estado
 
 
 def get_alertas_activas(db_path: str = DB_PATH) -> bool:
     estado = leer_estado_bot()
-    if ESTADO_JSON_PATH.exists() and "alertas_activas" in estado:
+    if "alertas_activas" in estado:
         return bool(estado["alertas_activas"])
     default = "true" if get_env_config()["alertas_activas_default"] else "false"
     val = get_config_valor("alertas_activas", default=default, db_path=db_path)
@@ -290,9 +553,110 @@ def set_alertas_activas(activo: bool, db_path: str = DB_PATH) -> bool:
     return flag
 
 
+# --- CRUD: METAS DE PRECIO Y OPERACIONES DEL USUARIO ---
+
+def crear_meta_precio(
+    tipo: str,
+    precio_meta: float,
+    tier_usd: float = 500.0,
+    db_path: str = DB_PATH,
+) -> None:
+    init_db(db_path)
+    tipo_u = tipo.strip().upper()
+    if tipo_u not in ("COMPRA", "VENTA"):
+        raise ValueError("tipo debe ser COMPRA o VENTA")
+    now_u = datetime.datetime.now(UTC_TZ)
+    db_execute(
+        "INSERT INTO metas_precio (ts_utc, ts_vet, tipo, precio_meta, tier_usd, activa) VALUES (?, ?, ?, ?, ?, 1)",
+        (
+            now_u.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            now_u.astimezone(VET_TZ).strftime("%Y-%m-%dT%H:%M:%S-04:00"),
+            tipo_u,
+            float(precio_meta),
+            float(tier_usd),
+        ),
+        db_path=db_path,
+    )
+
+
+def listar_metas_activas(db_path: str = DB_PATH) -> list[dict[str, Any]]:
+    init_db(db_path)
+    return db_fetchall(
+        "SELECT * FROM metas_precio WHERE activa = 1 ORDER BY id DESC",
+        db_path=db_path,
+    )
+
+
+def borrar_metas(db_path: str = DB_PATH) -> int:
+    init_db(db_path)
+    row = db_fetchone("SELECT COUNT(*) AS n FROM metas_precio WHERE activa = 1", db_path=db_path)
+    n = int(row["n"]) if row else 0
+    db_execute("UPDATE metas_precio SET activa = 0 WHERE activa = 1", db_path=db_path)
+    return n
+
+
+def marcar_meta_cumplida(meta_id: int, db_path: str = DB_PATH) -> None:
+    init_db(db_path)
+    ts_vet = now_vet().strftime("%Y-%m-%dT%H:%M:%S-04:00")
+    db_execute(
+        "UPDATE metas_precio SET activa = 0, cumplida_ts = ? WHERE id = ?",
+        (ts_vet, int(meta_id)),
+        db_path=db_path,
+    )
+
+
+def guardar_operacion_usuario(
+    tipo: str,
+    tasa_bs: float,
+    monto_usd: float = 500.0,
+    db_path: str = DB_PATH,
+) -> None:
+    init_db(db_path)
+    tipo_u = tipo.strip().upper()
+    if tipo_u not in ("COMPRA", "VENTA"):
+        raise ValueError("tipo debe ser COMPRA o VENTA")
+    db_execute(
+        "UPDATE operaciones_usuario SET activa = 0 WHERE tipo = ? AND activa = 1",
+        (tipo_u,),
+        db_path=db_path,
+    )
+    now_u = datetime.datetime.now(UTC_TZ)
+    db_execute(
+        "INSERT INTO operaciones_usuario (ts_utc, ts_vet, tipo, tasa_bs, monto_usd, activa) VALUES (?, ?, ?, ?, ?, 1)",
+        (
+            now_u.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+            now_u.astimezone(VET_TZ).strftime("%Y-%m-%dT%H:%M:%S-04:00"),
+            tipo_u,
+            float(tasa_bs),
+            float(monto_usd),
+        ),
+        db_path=db_path,
+    )
+
+
+def obtener_ultima_compra_activa(db_path: str = DB_PATH) -> dict[str, Any] | None:
+    init_db(db_path)
+    return db_fetchone(
+        "SELECT * FROM operaciones_usuario WHERE tipo = 'COMPRA' AND activa = 1 ORDER BY id DESC LIMIT 1",
+        db_path=db_path,
+    )
+
+
+def borrar_compra_activa(db_path: str = DB_PATH) -> int:
+    init_db(db_path)
+    row = db_fetchone(
+        "SELECT COUNT(*) AS n FROM operaciones_usuario WHERE tipo = 'COMPRA' AND activa = 1",
+        db_path=db_path,
+    )
+    n = int(row["n"]) if row else 0
+    db_execute("UPDATE operaciones_usuario SET activa = 0 WHERE tipo = 'COMPRA' AND activa = 1", db_path=db_path)
+    return n
+
+
+# --- SCRAPING BCV Y BINANCE P2P ---
+
 def fetch_bcv_rate(db_path: str = DB_PATH) -> tuple[float | None, str]:
-    """Obtiene tasa oficial BCV con cadena de 3 niveles: bcv.org.ve -> dolarapi -> caché SQLite."""
-    # Nivel 1: scraping directo BCV
+    """Obtiene tasa oficial BCV con cadena de 3 niveles: bcv.org.ve -> dolarapi -> caché DB."""
     try:
         res = requests.get(BCV_URL, headers=HTTP_HEADERS, verify=False, timeout=8)
         res.raise_for_status()
@@ -307,7 +671,6 @@ def fetch_bcv_rate(db_path: str = DB_PATH) -> tuple[float | None, str]:
     except Exception as e:
         print(f"[!] Error BCV live: {e}")
 
-    # Nivel 2: fallback CDN en vivo (DolarApi)
     try:
         res = requests.get(DOLARAPI_OFICIAL_URL, headers=HTTP_HEADERS, timeout=8)
         res.raise_for_status()
@@ -318,41 +681,58 @@ def fetch_bcv_rate(db_path: str = DB_PATH) -> tuple[float | None, str]:
     except Exception as e:
         print(f"[!] Error BCV dolarapi: {e}")
 
-    # Nivel 3: último BCV válido en base de datos
     try:
         init_db(db_path)
-        with get_conn(db_path) as conn:
-            row = conn.execute(
-                """
-                SELECT bcv FROM cotizaciones
-                WHERE bcv > 0
-                ORDER BY
-                    CASE WHEN origen = 'propio' AND bcv_fuente IN ('live', 'dolarapi') THEN 0 ELSE 1 END,
-                    ts_utc DESC
-                LIMIT 1
-                """
-            ).fetchone()
-            if row and row["bcv"]:
-                return float(row["bcv"]), "cache"
+        row = db_fetchone(
+            """
+            SELECT bcv FROM cotizaciones
+            WHERE bcv > 0
+            ORDER BY
+                CASE WHEN origen = 'propio' AND bcv_fuente IN ('live', 'dolarapi') THEN 0 ELSE 1 END,
+                ts_utc DESC
+            LIMIT 1
+            """,
+            db_path=db_path,
+        )
+        if row and row["bcv"]:
+            return float(row["bcv"]), "cache"
     except Exception as e:
         print(f"[!] Error BCV cache: {e}")
 
     return None, "error"
 
 
-def _summarize_orderbook(rows: list[dict[str, Any]], total_reported: int | None) -> dict[str, Any] | None:
+def _summarize_orderbook(
+    rows: list[dict[str, Any]],
+    total_reported: int | None,
+    amount_ves: float = 0.0,
+    min_usdt_needed: float | None = None,
+) -> dict[str, Any] | None:
     prices: list[float] = []
     vols: list[float] = []
-    for item in rows:
+    exec_prices: list[float] = []
+    first_exec_idx: int | None = None
+
+    for idx, item in enumerate(rows):
         adv = item.get("adv") or {}
         try:
             p = float(adv["price"])
             v = float(adv.get("tradableQuantity", 0.0))
+            max_amt = float(adv.get("dynamicMaxSingleTransAmount") or adv.get("maxSingleTransAmount") or 0.0)
         except (KeyError, TypeError, ValueError):
             continue
-        if p > 0:
-            prices.append(p)
-            vols.append(max(0.0, v))
+        if p <= 0:
+            continue
+        prices.append(p)
+        vols.append(max(0.0, v))
+
+        if min_usdt_needed and min_usdt_needed > 0:
+            liq_ok = v >= (min_usdt_needed * 0.90)
+            max_ok = (max_amt == 0.0) or (max_amt >= amount_ves * 0.98)
+            if liq_ok and max_ok:
+                exec_prices.append(p)
+                if first_exec_idx is None:
+                    first_exec_idx = len(prices) - 1
 
     if not prices:
         return None
@@ -364,6 +744,13 @@ def _summarize_orderbook(rows: list[dict[str, Any]], total_reported: int | None)
     vwap = float(sum(p * v for p, v in zip(p5, v5)) / sum_v5) if sum_v5 > 0 else med
     std5 = float(statistics.pstdev(p5)) if len(p5) > 1 else 0.0
 
+    if exec_prices:
+        exec_price = float(statistics.median(exec_prices[:3]))
+        bait_skipped = int(first_exec_idx or 0)
+    else:
+        exec_price = med
+        bait_skipped = 0
+
     return {
         "best": float(p5[0]),
         "median": med,
@@ -371,8 +758,10 @@ def _summarize_orderbook(rows: list[dict[str, Any]], total_reported: int | None)
         "min5": float(min(p5)),
         "max5": float(max(p5)),
         "std5": std5,
-        "liq10_usdt": float(sum(vols)),
+        "liq10_usdt": float(sum(vols[:10])),
         "ads_total": int(total_reported if total_reported is not None else len(rows)),
+        "exec_price": exec_price,
+        "bait_skipped": bait_skipped,
     }
 
 
@@ -380,8 +769,10 @@ def fetch_binance_orderbook(
     trade_type: str,
     amount_ves: float,
     pay_types: list[str] | None = None,
+    min_usdt_needed: float | None = None,
+    rows_limit: int = 15,
 ) -> dict[str, Any] | None:
-    """Consulta el libro de órdenes Binance P2P USDT/VES (Top 10, métricas Top 5)."""
+    """Consulta el libro de órdenes Binance P2P USDT/VES con filtro anti-anuncio carnada."""
     cfg = get_env_config()
     pay_types = pay_types or cfg["pay_types"]
     headers = {**HTTP_HEADERS, "Content-Type": "application/json"}
@@ -400,21 +791,26 @@ def fetch_binance_orderbook(
             "page": 1,
             "payTypes": pay_types,
             "publisherType": filtro["publisherType"],
-            "rows": 10,
+            "rows": int(rows_limit),
             "tradeType": trade_type,
             "transAmount": trans_amount,
         }
         try:
-            res = requests.post(BINANCE_P2P_URL, json=payload, headers=headers, timeout=15)
+            res = requests.post(BINANCE_P2P_URL, json=payload, headers=headers, timeout=12)
             data = res.json()
             rows = data.get("data") or []
             if data.get("success") and rows:
-                summary = _summarize_orderbook(rows, data.get("total"))
+                summary = _summarize_orderbook(
+                    rows,
+                    data.get("total"),
+                    amount_ves=amount_ves,
+                    min_usdt_needed=min_usdt_needed,
+                )
                 if summary:
                     summary["usados_solo_verificados"] = bool(filtro["merchantCheck"])
                     return summary
         except Exception as e:
-            print(f"[!] Error Binance P2P ({trade_type}, {trans_amount} VES): {e}")
+            print(f"[!] Error Binance P2P ({trade_type}, {pay_types}, {trans_amount} VES): {e}")
             break
 
     return None
@@ -454,19 +850,21 @@ def _calc_derivados(
 
 
 INSERT_COT_SQL = """
-INSERT OR IGNORE INTO cotizaciones (
+INSERT INTO cotizaciones (
     ts_utc, ts_vet, tier_usd, pay_type, monto_ves_filtro, bcv, bcv_fuente,
     p2p_buy_best, p2p_buy_median, p2p_buy_vwap, p2p_buy_min5, p2p_buy_max5, p2p_buy_std5,
     p2p_buy_liq10_usdt, p2p_buy_ads_total,
     p2p_sell_best, p2p_sell_median, p2p_sell_vwap, p2p_sell_min5, p2p_sell_max5, p2p_sell_std5,
     p2p_sell_liq10_usdt, p2p_sell_ads_total,
-    spread_ves, spread_pct, brecha_buy_pct, brecha_sell_pct, factor_buy, factor_sell, origen
+    spread_ves, spread_pct, brecha_buy_pct, brecha_sell_pct, factor_buy, factor_sell, origen,
+    p2p_buy_exec, p2p_sell_exec, pagomovil_buy, pagomovil_sell
 ) VALUES (
     ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?, ?
-)
+    ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?
+) ON CONFLICT (ts_utc, tier_usd, pay_type, origen) DO NOTHING
 """
 
 
@@ -483,6 +881,8 @@ def _row_tuple(d: dict[str, Any]) -> tuple[Any, ...]:
         d.get("spread_ves"), d.get("spread_pct"), d.get("brecha_buy_pct"),
         d.get("brecha_sell_pct"), d.get("factor_buy"), d.get("factor_sell"),
         d["origen"],
+        d.get("p2p_buy_exec"), d.get("p2p_sell_exec"),
+        d.get("pagomovil_buy"), d.get("pagomovil_sell"),
     )
 
 
@@ -573,15 +973,16 @@ def recolectar_muestra(
     pay_types: list[str] | None = None,
     db_path: str = DB_PATH,
     actualizar_archivos_git: bool = True,
+    incluir_pagomovil: bool = True,
 ) -> list[dict[str, Any]]:
-    """Captura BCV + libro P2P BUY/SELL para todos los tickets configurados y los persiste en SQLite (y CSVs)."""
+    """Captura BCV + libro P2P BDV (anti-carnada) + PagoMovil en paralelo y persiste en Neon/SQLite."""
     init_db(db_path)
     cfg = get_env_config()
     tiers_usd = tiers_usd if tiers_usd is not None else cfg["tiers_usd"]
     pay_types = pay_types if pay_types is not None else cfg["pay_types"]
     pay_type_str = ",".join(pay_types)
-    if IS_SERVERLESS:
-        actualizar_archivos_git = False
+    if IS_SERVERLESS or usar_postgres():
+        actualizar_archivos_git = False if IS_SERVERLESS else actualizar_archivos_git
 
     bcv, bcv_fuente = fetch_bcv_rate(db_path=db_path)
     if bcv is None:
@@ -593,17 +994,25 @@ def recolectar_muestra(
     ts_utc = now_u.strftime("%Y-%m-%dT%H:%M:%S+00:00")
     ts_vet = now_v.strftime("%Y-%m-%dT%H:%M:%S-04:00")
 
-    resultados: list[dict[str, Any]] = []
-    tuplas: list[tuple[Any, ...]] = []
+    primary_usd = float(cfg["primary_usd"])
+    primary_ves = round(bcv * primary_usd, 2)
+    est_usdt_prim = primary_ves / max(bcv * 1.15, bcv)
 
-    # Consultar en paralelo BUY/SELL para todos los tickets (baja latencia ~3.5s -> ~0.8s)
-    obs: dict[tuple[int, str], dict[str, Any] | None] = {}
-    with ThreadPoolExecutor(max_workers=max(2, min(4, len(tiers_usd) * 2))) as ex:
-        futuros = {}
+    obs: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futuros: dict[tuple[Any, ...], Any] = {}
         for idx, tier in enumerate(tiers_usd):
             monto_ves = round(bcv * float(tier), 2)
+            est_usdt = monto_ves / max(bcv * 1.15, bcv)
             for tt in ("BUY", "SELL"):
-                futuros[(idx, tt)] = ex.submit(fetch_binance_orderbook, tt, monto_ves, pay_types)
+                futuros[("bdv", idx, tt)] = ex.submit(
+                    fetch_binance_orderbook, tt, monto_ves, pay_types, est_usdt, 15
+                )
+        if incluir_pagomovil and "PagoMovil" not in pay_types:
+            for tt in ("BUY", "SELL"):
+                futuros[("pm", 0, tt)] = ex.submit(
+                    fetch_binance_orderbook, tt, primary_ves, ["PagoMovil"], est_usdt_prim, 10
+                )
         for key, fut in futuros.items():
             try:
                 obs[key] = fut.result()
@@ -611,11 +1020,19 @@ def recolectar_muestra(
                 print(f"[!] Error futuro Binance P2P {key}: {e}")
                 obs[key] = None
 
+    pm_buy_ob = obs.get(("pm", 0, "BUY"))
+    pm_sell_ob = obs.get(("pm", 0, "SELL"))
+    pm_buy = pm_buy_ob["exec_price"] if pm_buy_ob else None
+    pm_sell = pm_sell_ob["exec_price"] if pm_sell_ob else None
+
+    resultados: list[dict[str, Any]] = []
+    tuplas: list[tuple[Any, ...]] = []
+
     for idx, tier in enumerate(tiers_usd):
         tier_f = float(tier)
         monto_ves = round(bcv * tier_f, 2)
-        buy_ob = obs.get((idx, "BUY"))
-        sell_ob = obs.get((idx, "SELL"))
+        buy_ob = obs.get(("bdv", idx, "BUY"))
+        sell_ob = obs.get(("bdv", idx, "SELL"))
 
         if buy_ob is None and sell_ob is None:
             print(f"[!] Sin datos Binance P2P para tier {tier_f:.0f} USD ({monto_ves:.0f} VES).")
@@ -623,7 +1040,10 @@ def recolectar_muestra(
 
         buy_med = buy_ob["median"] if buy_ob else None
         sell_med = sell_ob["median"] if sell_ob else None
+        buy_exec = buy_ob["exec_price"] if buy_ob else None
+        sell_exec = sell_ob["exec_price"] if sell_ob else None
         deriv = _calc_derivados(bcv, buy_med, sell_med)
+        is_primary = abs(tier_f - primary_usd) < 1e-6
 
         rec: dict[str, Any] = {
             "ts_utc": ts_utc,
@@ -651,18 +1071,23 @@ def recolectar_muestra(
             "p2p_sell_ads_total": sell_ob["ads_total"] if sell_ob else None,
             **deriv,
             "origen": "propio",
+            "p2p_buy_exec": buy_exec,
+            "p2p_sell_exec": sell_exec,
+            "pagomovil_buy": pm_buy if is_primary else None,
+            "pagomovil_sell": pm_sell if is_primary else None,
+            # Metadatos efímeros en memoria (no se guardan como columnas extra en DB)
+            "buy_bait_skipped": buy_ob["bait_skipped"] if buy_ob else 0,
+            "sell_bait_skipped": sell_ob["bait_skipped"] if sell_ob else 0,
         }
         resultados.append(rec)
         tuplas.append(_row_tuple(rec))
 
     if tuplas:
-        with get_conn(db_path) as conn:
-            conn.executemany(INSERT_COT_SQL, tuplas)
-            conn.commit()
-        if actualizar_archivos_git:
+        db_executemany(INSERT_COT_SQL, tuplas, db_path=db_path)
+        if actualizar_archivos_git and not IS_SERVERLESS:
             _append_propio_csv(resultados)
             prim_row = next(
-                (r for r in resultados if abs(float(r["tier_usd"]) - cfg["primary_usd"]) < 1e-6),
+                (r for r in resultados if abs(float(r["tier_usd"]) - primary_usd) < 1e-6),
                 resultados[0],
             )
             _append_historial_csv(prim_row, now_v)
@@ -725,20 +1150,35 @@ def _importar_propio_csv_texto(text: str, db_path: str = DB_PATH) -> int:
             "factor_buy": _parse_float_opt(raw.get("factor_buy")),
             "factor_sell": _parse_float_opt(raw.get("factor_sell")),
             "origen": raw.get("origen") or "propio",
+            "p2p_buy_exec": _parse_float_opt(raw.get("p2p_buy_exec")),
+            "p2p_sell_exec": _parse_float_opt(raw.get("p2p_sell_exec")),
+            "pagomovil_buy": _parse_float_opt(raw.get("pagomovil_buy")),
+            "pagomovil_sell": _parse_float_opt(raw.get("pagomovil_sell")),
         }
         rows_to_insert.append(_row_tuple(rec))
     if not rows_to_insert:
         return 0
-    with get_conn(db_path) as conn:
-        before = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'propio'").fetchone()[0]
-        conn.executemany(INSERT_COT_SQL, rows_to_insert)
-        conn.commit()
-        after = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'propio'").fetchone()[0]
-    return int(after - before)
+    before = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'propio'", db_path=db_path) or {})["n"])
+    db_executemany(INSERT_COT_SQL, rows_to_insert, db_path=db_path)
+    after = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'propio'", db_path=db_path) or {})["n"])
+    return after - before
+
+
+def asegurar_seed_nube(db_path: str = DB_PATH) -> dict[str, int]:
+    """Si Neon Postgres está recién creado (<50 filas), importa historial.csv y cotizaciones_bdv.csv."""
+    init_db(db_path)
+    row = db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones", db_path=db_path)
+    if row and int(row["n"]) >= 50:
+        return {"legacy_importados": 0, "bdv_importados": 0}
+    leg = migrar_csv_legacy(db_path=db_path)
+    bdv = 0
+    if PROPIO_CSV_PATH.exists():
+        bdv = _importar_propio_csv_texto(PROPIO_CSV_PATH.read_text(encoding="utf-8-sig"), db_path=db_path)
+    return {"legacy_importados": leg, "bdv_importados": bdv}
 
 
 def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
-    """Sincroniza bidireccionalmente historial.csv, datos/cotizaciones_bdv.csv y monitor.db."""
+    """Sincroniza bidireccionalmente historial.csv, datos/cotizaciones_bdv.csv y la base activa."""
     init_db(db_path)
     legacy_new = migrar_csv_legacy(db_path=db_path)
     importados_bdv = 0
@@ -756,7 +1196,6 @@ def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
             "bdv_exportados": 0,
         }
 
-    # Exportar filas 'propio' de SQLite a datos/cotizaciones_bdv.csv si faltan
     existing_keys: set[tuple[str, float, str]] = set()
     if PROPIO_CSV_PATH.exists():
         with PROPIO_CSV_PATH.open("r", encoding="utf-8-sig", newline="") as f:
@@ -766,13 +1205,10 @@ def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
                 except Exception:
                     continue
 
-    with get_conn(db_path) as conn:
-        db_rows = [
-            dict(r)
-            for r in conn.execute(
-                f"SELECT {', '.join(COT_COLUMNS)} FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC, tier_usd DESC"
-            ).fetchall()
-        ]
+    db_rows = db_fetchall(
+        f"SELECT {', '.join(COT_COLUMNS)} FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC, tier_usd DESC",
+        db_path=db_path,
+    )
     missing_rows = [
         r for r in db_rows if (r["ts_utc"], float(r["tier_usd"]), r["pay_type"]) not in existing_keys
     ]
@@ -792,15 +1228,17 @@ def sincronizar_archivos_y_db(db_path: str = DB_PATH) -> dict[str, int]:
 
 
 def sincronizar_rapido_serverless(db_path: str = DB_PATH, ttl_sec: int = 600) -> None:
-    """Sincroniza /tmp SQLite en modo serverless (empaquetados + último BDV CSV de GitHub, TTL 10 min)."""
+    """En Vercel: usa Neon Postgres directo (sembrando si es nueva) o /tmp SQLite fallback."""
     init_db(db_path)
+    if usar_postgres():
+        asegurar_seed_nube(db_path=db_path)
+        return
+
     if SYNC_STAMP_PATH.exists():
         try:
             age = time.time() - float(SYNC_STAMP_PATH.read_text(encoding="utf-8").strip())
             if age < ttl_sec:
-                with get_conn(db_path) as conn:
-                    has_rows = conn.execute("SELECT 1 FROM cotizaciones LIMIT 1").fetchone()
-                if has_rows:
+                if db_fetchone("SELECT 1 AS ok FROM cotizaciones LIMIT 1", db_path=db_path):
                     return
         except Exception:
             pass
@@ -866,12 +1304,10 @@ def migrar_csv_legacy(csv_path: str = LEGACY_CSV_PATH, db_path: str = DB_PATH) -
     if not rows_to_insert:
         return 0
 
-    with get_conn(db_path) as conn:
-        before = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'csv_legacy'").fetchone()[0]
-        conn.executemany(INSERT_COT_SQL, rows_to_insert)
-        conn.commit()
-        after = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'csv_legacy'").fetchone()[0]
-    return int(after - before)
+    before = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'csv_legacy'", db_path=db_path) or {})["n"])
+    db_executemany(INSERT_COT_SQL, rows_to_insert, db_path=db_path)
+    after = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'csv_legacy'", db_path=db_path) or {})["n"])
+    return after - before
 
 
 def _seed_usdt_com_ve(db_path: str = DB_PATH) -> int:
@@ -917,16 +1353,15 @@ def _seed_usdt_com_ve(db_path: str = DB_PATH) -> int:
             float(r.brecha_buy_pct), float(r.brecha_sell_pct),
             float(r.factor_buy), float(r.factor_sell),
             "seed_intradia",
+            None, None, None, None,
         )
         for r in m.itertuples(index=False)
     ]
 
-    with get_conn(db_path) as conn:
-        before = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'seed_intradia'").fetchone()[0]
-        conn.executemany(INSERT_COT_SQL, rows)
-        conn.commit()
-        after = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'seed_intradia'").fetchone()[0]
-    return int(after - before)
+    before = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'seed_intradia'", db_path=db_path) or {})["n"])
+    db_executemany(INSERT_COT_SQL, rows, db_path=db_path)
+    after = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'seed_intradia'", db_path=db_path) or {})["n"])
+    return after - before
 
 
 def _seed_dolarapi(db_path: str = DB_PATH) -> int:
@@ -944,7 +1379,7 @@ def _seed_dolarapi(db_path: str = DB_PATH) -> int:
     full_idx = pd.date_range(p.index.min(), p.index.max(), freq="D")
     p = p.reindex(full_idx)
     if "oficial" in p.columns:
-        p["oficial"] = p["oficial"].ffill()  # Tasa BCV del viernes rige sábado y domingo
+        p["oficial"] = p["oficial"].ffill()
     p = p.dropna(subset=[c for c in ("oficial", "paralelo") if c in p.columns])
     p = p[p.index >= "2024-01-01"].copy()
     if p.empty or "oficial" not in p.columns or "paralelo" not in p.columns:
@@ -969,15 +1404,14 @@ def _seed_dolarapi(db_path: str = DB_PATH) -> int:
                 par, par, None, None, None, None, None, None,
                 0.0, 0.0, brecha, brecha, factor, factor,
                 "seed_diario",
+                None, None, None, None,
             )
         )
 
-    with get_conn(db_path) as conn:
-        before = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'seed_diario'").fetchone()[0]
-        conn.executemany(INSERT_COT_SQL, rows)
-        conn.commit()
-        after = conn.execute("SELECT COUNT(*) FROM cotizaciones WHERE origen = 'seed_diario'").fetchone()[0]
-    return int(after - before)
+    before = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'seed_diario'", db_path=db_path) or {})["n"])
+    db_executemany(INSERT_COT_SQL, rows, db_path=db_path)
+    after = int((db_fetchone("SELECT COUNT(*) AS n FROM cotizaciones WHERE origen = 'seed_diario'", db_path=db_path) or {})["n"])
+    return after - before
 
 
 def seed_historico(db_path: str = DB_PATH) -> dict[str, Any]:
@@ -1015,37 +1449,37 @@ def seed_historico(db_path: str = DB_PATH) -> dict[str, Any]:
 def get_resumen_db(db_path: str = DB_PATH) -> dict[str, Any]:
     """Devuelve conteos por origen, rango de fechas y última alerta enviada."""
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT origen, COUNT(*) AS n, MIN(ts_vet) AS min_ts, MAX(ts_vet) AS max_ts
-            FROM cotizaciones
-            GROUP BY origen
-            ORDER BY origen
-            """
-        ).fetchall()
-        por_origen = {
-            r["origen"]: {"n": int(r["n"]), "min_ts": r["min_ts"], "max_ts": r["max_ts"]}
-            for r in rows
-        }
-        tiers_propio = conn.execute(
-            """
-            SELECT tier_usd, COUNT(*) AS n, MAX(ts_vet) AS max_ts
-            FROM cotizaciones
-            WHERE origen = 'propio'
-            GROUP BY tier_usd
-            ORDER BY tier_usd DESC
-            """
-        ).fetchall()
-        ultima_alerta = conn.execute(
-            "SELECT * FROM alertas_log ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+    rows = db_fetchall(
+        """
+        SELECT origen, COUNT(*) AS n, MIN(ts_vet) AS min_ts, MAX(ts_vet) AS max_ts
+        FROM cotizaciones
+        GROUP BY origen
+        ORDER BY origen
+        """,
+        db_path=db_path,
+    )
+    por_origen = {
+        r["origen"]: {"n": int(r["n"]), "min_ts": r["min_ts"], "max_ts": r["max_ts"]}
+        for r in rows
+    }
+    tiers_propio = db_fetchall(
+        """
+        SELECT tier_usd, COUNT(*) AS n, MAX(ts_vet) AS max_ts
+        FROM cotizaciones
+        WHERE origen = 'propio'
+        GROUP BY tier_usd
+        ORDER BY tier_usd DESC
+        """,
+        db_path=db_path,
+    )
+    ultima_alerta = db_fetchone("SELECT * FROM alertas_log ORDER BY id DESC LIMIT 1", db_path=db_path)
 
     return {
+        "motor": motor_db_actual(),
         "total": sum(v["n"] for v in por_origen.values()),
         "por_origen": por_origen,
-        "tiers_propio": [dict(r) for r in tiers_propio],
-        "ultima_alerta": dict(ultima_alerta) if ultima_alerta else None,
+        "tiers_propio": tiers_propio,
+        "ultima_alerta": ultima_alerta,
         "alertas_activas": get_alertas_activas(db_path=db_path),
     }
 
@@ -1053,21 +1487,18 @@ def get_resumen_db(db_path: str = DB_PATH) -> dict[str, Any]:
 def get_ultimas_muestras_propias(db_path: str = DB_PATH) -> dict[float, dict[str, Any]]:
     """Devuelve la última muestra 'propio' disponible para cada tier_usd."""
     init_db(db_path)
-    out: dict[float, dict[str, Any]] = {}
-    with get_conn(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT c.*
-            FROM cotizaciones c
-            INNER JOIN (
-                SELECT tier_usd, MAX(ts_utc) AS max_ts
-                FROM cotizaciones
-                WHERE origen = 'propio'
-                GROUP BY tier_usd
-            ) m ON c.tier_usd = m.tier_usd AND c.ts_utc = m.max_ts
-            WHERE c.origen = 'propio'
-            """
-        ).fetchall()
-        for r in rows:
-            out[float(r["tier_usd"])] = dict(r)
-    return out
+    rows = db_fetchall(
+        """
+        SELECT c.*
+        FROM cotizaciones c
+        INNER JOIN (
+            SELECT tier_usd, MAX(ts_utc) AS max_ts
+            FROM cotizaciones
+            WHERE origen = 'propio'
+            GROUP BY tier_usd
+        ) m ON c.tier_usd = m.tier_usd AND c.ts_utc = m.max_ts
+        WHERE c.origen = 'propio'
+        """,
+        db_path=db_path,
+    )
+    return {float(r["tier_usd"]): r for r in rows}

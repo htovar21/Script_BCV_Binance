@@ -3,6 +3,17 @@
     "api/webhook.py": {
       "maxDuration": 60,
       "excludeFiles": "{venv/**,.venv/**,.git/**,*.db*,*.xlsx,*.zip,__pycache__/**}"
+    },
+    "api/collect.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{venv/**,.venv/**,.git/**,*.db*,*.xlsx,*.zip,__pycache__/**}"
+    }
+  },
+  "schedules": {
+    "collect-usdt-ves": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/collect",
+      "requestMethod": "GET"
     }
   },
   "rewrites": [

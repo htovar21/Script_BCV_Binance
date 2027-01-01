@@ -27,14 +27,21 @@ from collector import (
     DB_PATH,
     UTC_TZ,
     VET_TZ,
+    db_execute,
+    db_fetchall,
+    db_fetchone,
+    db_read_df,
     get_alertas_activas,
-    get_conn,
     get_env_config,
     get_ultimas_muestras_propias,
     guardar_estado_bot,
     init_db,
     leer_estado_bot,
+    listar_metas_activas,
+    marcar_meta_cumplida,
     now_vet,
+    obtener_ultima_compra_activa,
+    recolectar_muestra,
 )
 
 PERFILES_CACHE_PATH = BASE_DIR / "datos" / "perfiles_precalculados.json"
@@ -54,23 +61,22 @@ CICLO_LABELS = [
 def _cargar_serie_intradia(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
     """Carga SOLO muestras de resolución intradía ('propio' tier primario + 'seed_intradia')."""
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        df = pd.read_sql_query(
-            """
-            SELECT ts_utc, ts_vet, tier_usd, bcv, p2p_buy_median, p2p_sell_median,
-                   spread_pct, brecha_buy_pct, brecha_sell_pct, origen
-            FROM cotizaciones
-            WHERE (
-                (origen = 'propio' AND ABS(tier_usd - ?) < 1e-6)
-                OR origen = 'seed_intradia'
-            )
-            AND p2p_buy_median IS NOT NULL
-            AND p2p_sell_median IS NOT NULL
-            ORDER BY ts_utc ASC
-            """,
-            conn,
-            params=(float(tier_usd),),
+    df = db_read_df(
+        """
+        SELECT ts_utc, ts_vet, tier_usd, bcv, p2p_buy_median, p2p_sell_median,
+               spread_pct, brecha_buy_pct, brecha_sell_pct, origen
+        FROM cotizaciones
+        WHERE (
+            (origen = 'propio' AND ABS(tier_usd - ?) < 1e-6)
+            OR origen = 'seed_intradia'
         )
+        AND p2p_buy_median IS NOT NULL
+        AND p2p_sell_median IS NOT NULL
+        ORDER BY ts_utc ASC
+        """,
+        params=(float(tier_usd),),
+        db_path=db_path,
+    )
     if df.empty:
         return df
 
@@ -103,28 +109,27 @@ def _cargar_serie_intradia(tier_usd: float = 500.0, db_path: str = DB_PATH) -> p
 def _cargar_serie_diaria_dedup(tier_usd: float = 500.0, db_path: str = DB_PATH) -> pd.DataFrame:
     """Colapsa cada fecha calendario a 1 único registro priorizando: propio > seed_intradia > csv_legacy > seed_diario."""
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        df = pd.read_sql_query(
-            """
-            SELECT ts_vet, bcv,
-                   COALESCE(p2p_buy_median, p2p_sell_median) AS p2p_buy_median,
-                   p2p_sell_median,
-                   COALESCE(brecha_buy_pct, brecha_sell_pct) AS brecha_buy_pct,
-                   brecha_sell_pct,
-                   spread_pct, origen
-            FROM cotizaciones
-            WHERE (
-                (origen = 'propio' AND ABS(tier_usd - ?) < 1e-6)
-                OR origen = 'seed_intradia'
-                OR origen = 'csv_legacy'
-                OR origen = 'seed_diario'
-            )
-            AND bcv > 0
-            ORDER BY ts_utc ASC
-            """,
-            conn,
-            params=(float(tier_usd),),
+    df = db_read_df(
+        """
+        SELECT ts_vet, bcv,
+               COALESCE(p2p_buy_median, p2p_sell_median) AS p2p_buy_median,
+               p2p_sell_median,
+               COALESCE(brecha_buy_pct, brecha_sell_pct) AS brecha_buy_pct,
+               brecha_sell_pct,
+               spread_pct, origen
+        FROM cotizaciones
+        WHERE (
+            (origen = 'propio' AND ABS(tier_usd - ?) < 1e-6)
+            OR origen = 'seed_intradia'
+            OR origen = 'csv_legacy'
+            OR origen = 'seed_diario'
         )
+        AND bcv > 0
+        ORDER BY ts_utc ASC
+        """,
+        params=(float(tier_usd),),
+        db_path=db_path,
+    )
     if df.empty:
         return df
 
@@ -229,8 +234,10 @@ def _round_records(df: pd.DataFrame, decimals: int = 4) -> list[dict[str, Any]]:
 
 def _db_tiene_seed_intradia(db_path: str = DB_PATH) -> bool:
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        row = conn.execute("SELECT 1 FROM cotizaciones WHERE origen = 'seed_intradia' LIMIT 1").fetchone()
+    row = db_fetchone(
+        "SELECT 1 AS ok FROM cotizaciones WHERE origen = 'seed_intradia' LIMIT 1",
+        db_path=db_path,
+    )
     return row is not None
 
 
@@ -507,6 +514,384 @@ def calcular_matriz_dia_hora(
     }
 
 
+def calcular_rangos_horarios_bs(
+    tier_usd: float = 500.0,
+    muestra_actual: dict[str, Any] | None = None,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Calcula mínima, adecuada (compra/venta) y máxima en Bs para cada hora de hoy y las 168h semanales."""
+    if muestra_actual is None:
+        mapa = get_ultimas_muestras_propias(db_path=db_path)
+        muestra_actual = mapa.get(float(tier_usd)) or (next(iter(mapa.values()), None))
+
+    if not muestra_actual:
+        return {"ok": False, "error": "Sin muestras propias aún."}
+
+    buy_now = float(
+        muestra_actual.get("p2p_buy_exec")
+        or muestra_actual.get("p2p_buy_median")
+        or muestra_actual.get("p2p_sell_median")
+        or muestra_actual["bcv"]
+    )
+    sell_now = float(
+        muestra_actual.get("p2p_sell_exec")
+        or muestra_actual.get("p2p_sell_median")
+        or buy_now
+    )
+    spread_bs = max(2.0, buy_now - sell_now)
+    ahora = now_vet()
+    hora_act = ahora.hour
+    dow_act = ahora.weekday()
+    hoy_str = ahora.strftime("%Y-%m-%d")
+
+    ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
+    pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
+    brecha_ref = float(muestra_actual.get("brecha_buy_pct") or 16.0)
+    denom = 100.0 + brecha_ref
+
+    def _fval(v: Any, default: float = 0.0) -> float:
+        try:
+            fv = float(v)
+            return default if (math.isnan(fv) or math.isinf(fv)) else fv
+        except (TypeError, ValueError):
+            return default
+
+    ph_map: dict[int, dict[str, float]] = {}
+    if not ph.empty:
+        for r in ph.itertuples(index=False):
+            h = int(r.hora)
+            ph_map[h] = {
+                "buy_m": _fval(getattr(r, "buy_delta_media", 0.0)),
+                "buy_p10": _fval(getattr(r, "buy_p10", -0.6), -0.6),
+                "buy_p90": _fval(getattr(r, "buy_p90", 0.6), 0.6),
+                "sell_m": _fval(getattr(r, "sell_delta_media", 0.0)),
+            }
+
+    dow_map: dict[int, float] = {}
+    if not pdow.empty:
+        for r in pdow.itertuples(index=False):
+            dow_map[int(r.dow)] = _fval(getattr(r, "brecha_rel_media", 0.0)) / denom * 100.0
+
+    base_buy_h = ph_map.get(hora_act, {}).get("buy_m", 0.0)
+    base_dow = dow_map.get(dow_act, 0.0)
+    nivel_hoy_bs = buy_now / (1.0 + (base_buy_h / 100.0))
+
+    df_hoy_real = db_read_df(
+        """
+        SELECT ts_vet, p2p_buy_median, p2p_buy_exec, p2p_sell_median, p2p_sell_exec,
+               p2p_buy_best, p2p_sell_best
+        FROM cotizaciones
+        WHERE origen = 'propio' AND ABS(tier_usd - ?) < 1e-6 AND ts_vet LIKE ?
+        ORDER BY ts_utc ASC
+        """,
+        params=(float(tier_usd), f"{hoy_str}%"),
+        db_path=db_path,
+    )
+
+    real_por_hora: dict[int, tuple[float, float, int]] = {}
+    real_min_hoy = min(buy_now, sell_now)
+    real_max_hoy = max(buy_now, sell_now)
+    n_muestras_hoy = 0
+    if not df_hoy_real.empty:
+        b_col = df_hoy_real["p2p_buy_exec"].fillna(df_hoy_real["p2p_buy_median"]).dropna()
+        s_col = df_hoy_real["p2p_sell_exec"].fillna(df_hoy_real["p2p_sell_median"]).dropna()
+        vals = pd.concat([b_col, s_col], ignore_index=True)
+        if not vals.empty:
+            real_min_hoy = float(vals.min())
+            real_max_hoy = float(vals.max())
+            n_muestras_hoy = int(len(df_hoy_real))
+        df_hoy_real["hora"] = df_hoy_real["ts_vet"].str.slice(11, 13).astype(int)
+        for h, g in df_hoy_real.groupby("hora"):
+            vb = g["p2p_buy_exec"].fillna(g["p2p_buy_median"]).dropna()
+            vs = g["p2p_sell_exec"].fillna(g["p2p_sell_median"]).dropna()
+            vg = pd.concat([vb, vs], ignore_index=True)
+            if not vg.empty:
+                real_por_hora[int(h)] = (float(vg.min()), float(vg.max()), int(len(g)))
+
+    rows_24: list[dict[str, Any]] = []
+    for h in range(24):
+        info = ph_map.get(h, {"buy_m": 0.0, "buy_p10": -0.6, "buy_p90": 0.6, "sell_m": 0.0})
+        ad_compra = nivel_hoy_bs * (1.0 + info["buy_m"] / 100.0)
+        ad_venta = ad_compra - spread_bs * 0.90 + (info["sell_m"] - info["buy_m"]) / 100.0 * nivel_hoy_bs * 0.15
+        min_est = nivel_hoy_bs * (1.0 + info["buy_p10"] / 100.0) - spread_bs * 0.5
+        max_est = nivel_hoy_bs * (1.0 + info["buy_p90"] / 100.0)
+        r_min, r_max, n_r = real_por_hora.get(h, (np.nan, np.nan, 0))
+        rows_24.append(
+            {
+                "hora": h,
+                "hora_txt": f"{h:02d}:00",
+                "minima_bs": round(min(min_est, ad_venta - 1.0), 2),
+                "adecuada_compra_bs": round(ad_compra, 2),
+                "adecuada_venta_bs": round(min(ad_venta, ad_compra - 0.5), 2),
+                "maxima_bs": round(max(max_est, ad_compra + 1.0), 2),
+                "real_min_bs": round(r_min, 2) if n_r > 0 else None,
+                "real_max_bs": round(r_max, 2) if n_r > 0 else None,
+                "n_real": n_r,
+            }
+        )
+    df_hoy_24h = pd.DataFrame(rows_24)
+
+    rows_168: list[dict[str, Any]] = []
+    for dow in range(7):
+        d_diff = dow_map.get(dow, 0.0) - base_dow
+        nivel_d = nivel_hoy_bs * (1.0 + d_diff / 100.0)
+        for h in range(24):
+            info = ph_map.get(h, {"buy_m": 0.0, "buy_p10": -0.6, "buy_p90": 0.6, "sell_m": 0.0})
+            ad_c = nivel_d * (1.0 + info["buy_m"] / 100.0)
+            ad_v = ad_c - spread_bs * 0.90 + (info["sell_m"] - info["buy_m"]) / 100.0 * nivel_d * 0.15
+            min_e = nivel_d * (1.0 + info["buy_p10"] / 100.0) - spread_bs * 0.5
+            max_e = nivel_d * (1.0 + info["buy_p90"] / 100.0)
+            rows_168.append(
+                {
+                    "dia": DIAS_SEMANA[dow],
+                    "hora": f"{h:02d}:00",
+                    "minima_bs": round(min(min_e, ad_v - 1.0), 2),
+                    "adecuada_compra_bs": round(ad_c, 2),
+                    "adecuada_venta_bs": round(min(ad_v, ad_c - 0.5), 2),
+                    "maxima_bs": round(max(max_e, ad_c + 1.0), 2),
+                }
+            )
+    df_semana_168h = pd.DataFrame(rows_168)
+
+    fila_h = df_hoy_24h[df_hoy_24h["hora"] == hora_act].iloc[0]
+    hoy_resumen = {
+        "real_min_bs": round(real_min_hoy, 2),
+        "real_max_bs": round(real_max_hoy, 2),
+        "n_muestras_hoy": n_muestras_hoy,
+        "hora_actual": hora_act,
+        "hora_min_bs": float(fila_h["minima_bs"]),
+        "hora_max_bs": float(fila_h["maxima_bs"]),
+        "adecuada_compra_min": round(buy_now * 0.997, 2),
+        "adecuada_compra_max": round(buy_now * 1.0025, 2),
+        "tope_compra_bs": round(buy_now * 1.003, 2),
+        "adecuada_venta_min": round(sell_now * 0.9975, 2),
+        "adecuada_venta_max": round(sell_now * 1.003, 2),
+        "piso_venta_bs": round(sell_now * 0.997, 2),
+        "buy_exec": round(buy_now, 2),
+        "sell_exec": round(sell_now, 2),
+    }
+
+    return {
+        "ok": True,
+        "fecha_hoy": hoy_str,
+        "hoy_resumen": hoy_resumen,
+        "df_hoy_24h": df_hoy_24h,
+        "df_semana_168h": df_semana_168h,
+    }
+
+
+def evaluar_tasa_usuario(
+    tasa_bs: float,
+    lado: str = "ambos",
+    monto_usd: float = 500.0,
+    muestra_actual: dict[str, Any] | None = None,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Evalúa en vivo si una tasa ofrecida en Binance es buena, justa o mala (anti-trampa)."""
+    cfg = get_env_config()
+    if muestra_actual is None:
+        muestras = recolectar_muestra(
+            tiers_usd=[float(monto_usd)] if monto_usd in (50.0, 500.0) else cfg["tiers_usd"],
+            db_path=db_path,
+        )
+        if not muestras:
+            mapa = get_ultimas_muestras_propias(db_path=db_path)
+            muestra_actual = mapa.get(float(cfg["primary_usd"])) or next(iter(mapa.values()), None)
+        else:
+            muestra_actual = next(
+                (m for m in muestras if abs(float(m["tier_usd"]) - float(monto_usd)) < 1e-6),
+                muestras[0],
+            )
+    if not muestra_actual:
+        return {"ok": False, "error": "No se pudo consultar Binance ahora."}
+
+    bcv = float(muestra_actual["bcv"])
+    buy_ref = float(muestra_actual.get("p2p_buy_exec") or muestra_actual.get("p2p_buy_median") or bcv)
+    sell_ref = float(muestra_actual.get("p2p_sell_exec") or muestra_actual.get("p2p_sell_median") or buy_ref)
+    ves_total = bcv * float(monto_usd)
+    rangos = calcular_rangos_horarios_bs(tier_usd=float(muestra_actual["tier_usd"]), muestra_actual=muestra_actual, db_path=db_path)
+    hr = rangos.get("hoy_resumen", {}) if rangos.get("ok") else {}
+
+    def _calificar_compra() -> dict[str, Any]:
+        diff_bs = tasa_bs - buy_ref
+        diff_pct = (diff_bs / buy_ref) * 100.0
+        usdt_tasa = ves_total / tasa_bs
+        usdt_ref = ves_total / buy_ref
+        diff_usdt = usdt_tasa - usdt_ref
+        if diff_pct <= -0.15:
+            etiqueta = "🟢 EXCELENTE TASA (Barata)"
+        elif diff_pct <= 0.25:
+            etiqueta = "🟡 TASA ADECUADA (Justa)"
+        elif diff_pct <= 0.60:
+            etiqueta = "🟠 UN POCO CARA"
+        else:
+            etiqueta = "🔴 MALA TASA (Muy cara — busca otro anuncio)"
+        return {
+            "etiqueta": etiqueta,
+            "ref_bs": buy_ref,
+            "diff_bs": diff_bs,
+            "diff_pct": diff_pct,
+            "diff_usdt": diff_usdt,
+            "diff_ves_total": -diff_usdt * buy_ref,
+        }
+
+    def _calificar_venta() -> dict[str, Any]:
+        diff_bs = tasa_bs - sell_ref
+        diff_pct = (diff_bs / sell_ref) * 100.0
+        usdt_tasa = ves_total / tasa_bs
+        usdt_ref = ves_total / sell_ref
+        diff_usdt = usdt_ref - usdt_tasa
+        if diff_pct >= 0.15:
+            etiqueta = "🟢 EXCELENTE TASA (Pagan muy bien)"
+        elif diff_pct >= -0.25:
+            etiqueta = "🟡 TASA ADECUADA (Justa)"
+        elif diff_pct >= -0.60:
+            etiqueta = "🟠 UN POCO BAJA"
+        else:
+            etiqueta = "🔴 MALA TASA (Muy baja — te pagan de menos)"
+        return {
+            "etiqueta": etiqueta,
+            "ref_bs": sell_ref,
+            "diff_bs": diff_bs,
+            "diff_pct": diff_pct,
+            "diff_usdt": diff_usdt,
+            "diff_ves_total": diff_usdt * sell_ref,
+        }
+
+    ev_c = _calificar_compra() if lado in ("compra", "ambos") else None
+    ev_v = _calificar_venta() if lado in ("venta", "ambos") else None
+
+    pm_aviso = ""
+    pm_b = muestra_actual.get("pagomovil_buy")
+    pm_s = muestra_actual.get("pagomovil_sell")
+    if pm_b and (buy_ref - float(pm_b)) >= 4.0 and lado in ("compra", "ambos"):
+        pm_aviso = f"💳 Tip: En <b>Pago Móvil</b> hay compra a <b>{float(pm_b):,.2f} Bs</b> (ahorras {buy_ref - float(pm_b):.2f} Bs)."
+    elif pm_s and (float(pm_s) - sell_ref) >= 4.0 and lado in ("venta", "ambos"):
+        pm_aviso = f"💳 Tip: En <b>Pago Móvil</b> están pagando <b>{float(pm_s):,.2f} Bs</b> (+{float(pm_s) - sell_ref:.2f} Bs)."
+
+    lineas = [f"🔎 <b>Evaluación de tasa: {tasa_bs:,.2f} Bs</b> (BDV {monto_usd:.0f}$)"]
+    if ev_c:
+        signo = "+" if ev_c["diff_bs"] >= 0 else ""
+        impacto = (
+            f"ahorras <b>{ev_c['diff_usdt']:.2f} USDT</b>"
+            if ev_c["diff_usdt"] >= 0.05
+            else (
+                f"perderías <b>{abs(ev_c['diff_usdt']):.2f} USDT (~{abs(ev_c['diff_ves_total']):,.0f} Bs)</b>"
+                if ev_c["diff_usdt"] <= -0.05
+                else "diferencia mínima"
+            )
+        )
+        lineas += [
+            "",
+            f"🛒 <b>Si vas a COMPRAR:</b> {ev_c['etiqueta']}",
+            f"• Tasa justa ahora: <b>{buy_ref:,.2f} Bs</b> ({signo}{ev_c['diff_bs']:.2f} Bs)",
+            f"• En {monto_usd:.0f}$: {impacto}",
+        ]
+    if ev_v:
+        signo = "+" if ev_v["diff_bs"] >= 0 else ""
+        impacto = (
+            f"ganas <b>{ev_v['diff_usdt']:.2f} USDT</b> extra"
+            if ev_v["diff_usdt"] >= 0.05
+            else (
+                f"dejarías de ganar <b>{abs(ev_v['diff_usdt']):.2f} USDT (~{abs(ev_v['diff_ves_total']):,.0f} Bs)</b>"
+                if ev_v["diff_usdt"] <= -0.05
+                else "diferencia mínima"
+            )
+        )
+        lineas += [
+            "",
+            f"💰 <b>Si vas a VENDER:</b> {ev_v['etiqueta']}",
+            f"• Tasa justa ahora: <b>{sell_ref:,.2f} Bs</b> ({signo}{ev_v['diff_bs']:.2f} Bs)",
+            f"• En {monto_usd:.0f}$: {impacto}",
+        ]
+    if hr:
+        lineas += [
+            "",
+            f"📊 <b>Hoy:</b> Mín <b>{hr['real_min_bs']:,.2f} Bs</b> | Máx <b>{hr['real_max_bs']:,.2f} Bs</b>",
+        ]
+    if pm_aviso:
+        lineas.append(pm_aviso)
+    bait_c = int(muestra_actual.get("buy_bait_skipped") or 0)
+    bait_v = int(muestra_actual.get("sell_bait_skipped") or 0)
+    if (lado == "compra" and bait_c > 0) or (lado == "venta" and bait_v > 0) or (lado == "ambos" and (bait_c > 0 or bait_v > 0)):
+        lineas.append("<i>(Se ignoraron anuncios con poco saldo que no cubren tu monto completo.)</i>")
+
+    return {
+        "ok": True,
+        "tasa_bs": tasa_bs,
+        "compra": ev_c,
+        "venta": ev_v,
+        "texto_html": "\n".join(lineas),
+    }
+
+
+def evaluar_metas_y_ganancia(
+    muestra_primaria: dict[str, Any] | None,
+    db_path: str = DB_PATH,
+    marcar_cumplidas: bool = True,
+) -> dict[str, Any]:
+    """Evalúa metas de precio activas, ganancia real de última compra y ventaja PagoMovil vs BDV."""
+    out: dict[str, Any] = {"alertas_metas": [], "ganancia_linea": "", "pagomovil_aviso": ""}
+    if not muestra_primaria:
+        return out
+
+    buy_now = float(muestra_primaria.get("p2p_buy_exec") or muestra_primaria.get("p2p_buy_median") or 0.0)
+    sell_now = float(muestra_primaria.get("p2p_sell_exec") or muestra_primaria.get("p2p_sell_median") or 0.0)
+
+    for meta in listar_metas_activas(db_path=db_path):
+        tipo = str(meta["tipo"]).upper()
+        obj = float(meta["precio_meta"])
+        cumplida = False
+        msg = ""
+        if tipo == "COMPRA" and buy_now > 0 and buy_now <= obj:
+            cumplida = True
+            msg = (
+                f"🎯 <b>¡META DE COMPRA ALCANZADA!</b>\n"
+                f"Pediste aviso en <b>{obj:,.2f} Bs</b> y ya hay compra en BDV a <b>{buy_now:,.2f} Bs</b>."
+            )
+        elif tipo == "VENTA" and sell_now > 0 and sell_now >= obj:
+            cumplida = True
+            msg = (
+                f"🎯 <b>¡META DE VENTA ALCANZADA!</b>\n"
+                f"Pediste aviso en <b>{obj:,.2f} Bs</b> y ya están pagando <b>{sell_now:,.2f} Bs</b> en BDV."
+            )
+        if cumplida:
+            out["alertas_metas"].append(msg)
+            if marcar_cumplidas:
+                marcar_meta_cumplida(int(meta["id"]), db_path=db_path)
+
+    ult_c = obtener_ultima_compra_activa(db_path=db_path)
+    if ult_c and sell_now > 0:
+        tasa_c = float(ult_c["tasa_bs"])
+        monto = float(ult_c.get("monto_usd") or 500.0)
+        if tasa_c > 0:
+            pct = (sell_now - tasa_c) / tasa_c * 100.0
+            diff_ves = (sell_now - tasa_c) * monto
+            diff_usd = diff_ves / sell_now
+            icono = "📈" if pct >= 0 else "📉"
+            signo = "+" if pct >= 0 else ""
+            out["ganancia_linea"] = (
+                f"{icono} <b>Tu compra ({tasa_c:,.2f} Bs):</b> "
+                f"<b>{signo}{pct:.2f}%</b> ({signo}{diff_usd:.2f}$ / {signo}{diff_ves:,.0f} Bs) | "
+                f"Meta +1%: <b>{tasa_c * 1.01:,.2f} Bs</b>"
+            )
+
+    pm_b = muestra_primaria.get("pagomovil_buy")
+    pm_s = muestra_primaria.get("pagomovil_sell")
+    if pm_b and buy_now > 0 and (buy_now - float(pm_b)) >= max(4.0, buy_now * 0.004):
+        out["pagomovil_aviso"] = (
+            f"💳 <b>Tip Pago Móvil:</b> compra en <b>{float(pm_b):,.2f} Bs</b> "
+            f"({buy_now - float(pm_b):.2f} Bs más barato que BDV)"
+        )
+    elif pm_s and sell_now > 0 and (float(pm_s) - sell_now) >= max(4.0, sell_now * 0.004):
+        out["pagomovil_aviso"] = (
+            f"💳 <b>Tip Pago Móvil:</b> venta en <b>{float(pm_s):,.2f} Bs</b> "
+            f"(+{float(pm_s) - sell_now:.2f} Bs más que BDV)"
+        )
+
+    return out
+
+
 def calcular_comparativa_tiers(
     tier_a: float = 500.0,
     tier_b: float = 50.0,
@@ -514,19 +899,18 @@ def calcular_comparativa_tiers(
 ) -> dict[str, Any]:
     """Compara el desempeño real en BDV de 500$ vs 50$ sobre capturas 'propio' emparejadas por ts_utc."""
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        df = pd.read_sql_query(
-            """
-            SELECT ts_utc, ts_vet, tier_usd, bcv, p2p_buy_median, p2p_sell_median,
-                   p2p_buy_vwap, p2p_sell_vwap, p2p_buy_std5, p2p_sell_std5,
-                   p2p_buy_liq10_usdt, p2p_sell_liq10_usdt, spread_pct, brecha_buy_pct, brecha_sell_pct
-            FROM cotizaciones
-            WHERE origen = 'propio' AND (ABS(tier_usd - ?) < 1e-6 OR ABS(tier_usd - ?) < 1e-6)
-            ORDER BY ts_utc ASC
-            """,
-            conn,
-            params=(float(tier_a), float(tier_b)),
-        )
+    df = db_read_df(
+        """
+        SELECT ts_utc, ts_vet, tier_usd, bcv, p2p_buy_median, p2p_sell_median,
+               p2p_buy_vwap, p2p_sell_vwap, p2p_buy_std5, p2p_sell_std5,
+               p2p_buy_liq10_usdt, p2p_sell_liq10_usdt, spread_pct, brecha_buy_pct, brecha_sell_pct
+        FROM cotizaciones
+        WHERE origen = 'propio' AND (ABS(tier_usd - ?) < 1e-6 OR ABS(tier_usd - ?) < 1e-6)
+        ORDER BY ts_utc ASC
+        """,
+        params=(float(tier_a), float(tier_b)),
+        db_path=db_path,
+    )
     if df.empty:
         return {"n_pares": 0, "df_pares": pd.DataFrame()}
 
@@ -1211,13 +1595,13 @@ def verificar_y_registrar_alerta(
     ult_json = (estado.get("ultimas_alertas_utc") or {}).get(tipo, "")
     if ult_json and ult_json >= cutoff_utc:
         return None
-    with get_conn(db_path) as conn:
-        reciente = conn.execute(
-            "SELECT id FROM alertas_log WHERE tipo = ? AND ts_utc >= ? LIMIT 1",
-            (tipo, cutoff_utc),
-        ).fetchone()
-        if reciente:
-            return None
+    reciente = db_fetchone(
+        "SELECT id FROM alertas_log WHERE tipo = ? AND ts_utc >= ? LIMIT 1",
+        (tipo, cutoff_utc),
+        db_path=db_path,
+    )
+    if reciente:
+        return None
 
     eq = senal.get("eq_primary") or {}
     if tipo == "COMPRA":
@@ -1253,26 +1637,25 @@ def verificar_y_registrar_alerta(
     if registrar:
         now_u = datetime.datetime.now(UTC_TZ)
         ts_u_str = now_u.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-        with get_conn(db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO alertas_log (ts_utc, ts_vet, tipo, tier_usd, precio, bcv, brecha_pct, zscore, percentil, mensaje)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ts_u_str,
-                    now_u.astimezone(VET_TZ).strftime("%Y-%m-%dT%H:%M:%S-04:00"),
-                    tipo,
-                    float(prim["tier_usd"]),
-                    float(precio),
-                    float(senal["bcv"]),
-                    float(brecha),
-                    float(zscore),
-                    float(percentil),
-                    mensaje,
-                ),
-            )
-            conn.commit()
+        db_execute(
+            """
+            INSERT INTO alertas_log (ts_utc, ts_vet, tipo, tier_usd, precio, bcv, brecha_pct, zscore, percentil, mensaje)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts_u_str,
+                now_u.astimezone(VET_TZ).strftime("%Y-%m-%dT%H:%M:%S-04:00"),
+                tipo,
+                float(prim["tier_usd"]),
+                float(precio),
+                float(senal["bcv"]),
+                float(brecha),
+                float(zscore),
+                float(percentil),
+                mensaje,
+            ),
+            db_path=db_path,
+        )
         ult_map = dict(estado.get("ultimas_alertas_utc") or {})
         ult_map[tipo] = ts_u_str
         guardar_estado_bot({"ultimas_alertas_utc": ult_map})
@@ -1393,13 +1776,12 @@ def generar_dashboard_tendencia(
 
     # Puntos propios de 50$ para superponer si existen
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        df50 = pd.read_sql_query(
-            "SELECT ts_vet, p2p_buy_median, p2p_sell_median FROM cotizaciones "
-            "WHERE origen = 'propio' AND ABS(tier_usd - ?) < 1e-6 ORDER BY ts_utc ASC",
-            conn,
-            params=(float(tier_secondary),),
-        )
+    df50 = db_read_df(
+        "SELECT ts_vet, p2p_buy_median, p2p_sell_median FROM cotizaciones "
+        "WHERE origen = 'propio' AND ABS(tier_usd - ?) < 1e-6 ORDER BY ts_utc ASC",
+        params=(float(tier_secondary),),
+        db_path=db_path,
+    )
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), dpi=150, sharex=True)
     fig.suptitle(
@@ -1464,8 +1846,10 @@ def generar_resumen_markdown(
     mat = calcular_matriz_dia_hora(tier_usd=tier_usd, db_path=db_path)
     comp = calcular_comparativa_tiers(tier_a=tier_usd, tier_b=tier_secondary, db_path=db_path)
 
-    with get_conn(db_path) as conn:
-        counts = dict(conn.execute("SELECT origen, COUNT(*) FROM cotizaciones GROUP BY origen").fetchall())
+    counts = {
+        r["origen"]: int(r["n"])
+        for r in db_fetchall("SELECT origen, COUNT(*) AS n FROM cotizaciones GROUP BY origen", db_path=db_path)
+    }
 
     lineas = [
         "# Informe Estadístico USDT/VES (Venezuela, UTC-4)",
@@ -1581,15 +1965,15 @@ def generar_excel_estadistico(
     tier_secondary = float(tier_secondary if tier_secondary is not None else cfg["secondary_usd"])
 
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        df_propio = pd.read_sql_query(
-            "SELECT * FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC",
-            conn,
-        )
-        counts = conn.execute(
-            "SELECT origen, COUNT(*) AS n, MIN(ts_vet) AS desde, MAX(ts_vet) AS hasta "
-            "FROM cotizaciones GROUP BY origen ORDER BY origen"
-        ).fetchall()
+    df_propio = db_read_df(
+        "SELECT * FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC",
+        db_path=db_path,
+    )
+    counts = db_fetchall(
+        "SELECT origen, COUNT(*) AS n, MIN(ts_vet) AS desde, MAX(ts_vet) AS hasta "
+        "FROM cotizaciones GROUP BY origen ORDER BY origen",
+        db_path=db_path,
+    )
 
     senal = evaluar_senal_actual(tier_primary=tier_usd, tier_secondary=tier_secondary, db_path=db_path)
     ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
@@ -1691,6 +2075,9 @@ def generar_excel_estadistico(
                 hojas.append(("10_Historial_Pronosticos", df_log))
         except Exception:
             pass
+    rangos = calcular_rangos_horarios_bs(tier_usd=tier_usd, db_path=db_path)
+    if rangos.get("ok") and not rangos["df_semana_168h"].empty:
+        hojas.append(("11_Rangos_Hora_y_Dia_Bs", rangos["df_semana_168h"]))
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -1715,11 +2102,10 @@ def generar_paquete_exportacion_zip(
     tier_secondary = float(tier_secondary if tier_secondary is not None else cfg["secondary_usd"])
 
     init_db(db_path)
-    with get_conn(db_path) as conn:
-        df_propio = pd.read_sql_query(
-            "SELECT * FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC",
-            conn,
-        )
+    df_propio = db_read_df(
+        "SELECT * FROM cotizaciones WHERE origen = 'propio' ORDER BY ts_utc ASC",
+        db_path=db_path,
+    )
 
     ph = calcular_perfil_horario(tier_usd=tier_usd, db_path=db_path)
     pdow = calcular_perfil_dia_semana(tier_usd=tier_usd, db_path=db_path)
